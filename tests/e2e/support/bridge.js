@@ -33,13 +33,20 @@ export function bridgeChildEnv(workspace, extraEnv = {}) {
   const overlayRoot = overlayRoots.get(workspace) ?? writeOverlay(workspace);
   overlayRoots.set(workspace, overlayRoot);
   const nodePath = [overlayRoot, workspace.env.NODE_PATH].filter(Boolean).join(path.delimiter);
-  return {
+  const env = {
     ...workspace.env,
     CCDM_TEST_ACCELERATE_TYPING: "1",
     NODE_OPTIONS: `--require ${nodeOptionPath(path.join(workspace.repoDir, "tests/e2e/support/preload.cjs"))}`,
     NODE_PATH: nodePath,
     ...extraEnv,
   };
+  for (const [key, value] of Object.entries(extraEnv)) {
+    if (value === undefined) delete env[key];
+  }
+  if (extraEnv.CCDM_REMINDER_PYTHON !== undefined && !Object.prototype.hasOwnProperty.call(extraEnv, "CCDM_PYTHON")) {
+    delete env.CCDM_PYTHON;
+  }
+  return env;
 }
 
 // A client's way to the Router: the socket path on POSIX. On Windows a resolver

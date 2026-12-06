@@ -2296,6 +2296,10 @@ function buildEnv(workspace, extraEnv = {}) {
   for (const [key, value] of Object.entries(extraEnv)) {
     if (value === undefined) delete env[key];
   }
+  // A test that sets CCDM_REMINDER_PYTHON explicitly must not be shadowed by the default workspace CCDM_PYTHON.
+  if (extraEnv.CCDM_REMINDER_PYTHON !== undefined && !Object.prototype.hasOwnProperty.call(extraEnv, "CCDM_PYTHON")) {
+    delete env.CCDM_PYTHON;
+  }
   // A test's own PYTHONPATH must not take away the os.kill(pid, 0) guard.
   if (WIN && extraEnv.PYTHONPATH && workspace.env.PYTHONPATH) {
     env.PYTHONPATH = `${workspace.env.PYTHONPATH}${path.delimiter}${extraEnv.PYTHONPATH}`;
