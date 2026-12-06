@@ -72,12 +72,14 @@ const { RouterClient } = require("./router/client.js");
 const {
   AGENT_MESSAGE_TOOLS,
   AGENT_MESSAGE_TRUST_NOTE,
+  ROOT_AGENT_MESSAGE_TRUST_NOTE,
   agentMessageLabel,
   createAgentDeliveryHandler,
   formatAgentReplyResult,
   formatAgentRequestResult,
   formatAgentTargets,
   isExpiredAgentRequest,
+  isRootAgentMessagesEnabled,
   requestAgentIdempotent,
 } = require("./agent-messages-session.js");
 const { clearAgentStarted, markPaused, markReplied, markTurn, resetActivity } = require("./thread-activity.js");
@@ -107,6 +109,11 @@ const AGENT_MESSAGE_INSTRUCTIONS = [
   "Use list_agent_targets to see granted projects and live conversations, send_agent_request(target, text, timeout_minutes?) to send an Agent Request, and send_agent_reply(request_id, text) to answer one open Agent Request addressed to this conversation.",
   AGENT_MESSAGE_TRUST_NOTE,
 ].join(" ");
+const ROOT_AGENT_MESSAGE_INSTRUCTIONS = [
+  'Agent Messages arrive as <channel source="ccdm" sender="agent" agent_message="request|reply|notice" request_id="..." from_project="..." from_conversation="..." user="..." ts="..."> (with machine="..." when from or about a Peer Machine, and message_id when a record post exists).',
+  "Use list_agent_targets to see available projects and live conversations, send_agent_request(target, text, timeout_minutes?) to send an Agent Request, and send_agent_reply(request_id, text) to answer one open Agent Request addressed to root.",
+  ROOT_AGENT_MESSAGE_TRUST_NOTE,
+].join(" ");
 
 const ROOT = process.env.CCDM_ROUTER_ROLE === "root";
 const THREAD_ID = ROOT ? "" : process.env.CCDM_THREAD_ID || "";
@@ -135,6 +142,7 @@ const CAPABILITY = REMINDERS && !THREAD;
 const REMINDER_PROJECT_ROOT = process.env.CCDM_REMINDER_PROJECT_ROOT || path.dirname(__dirname);
 const REMINDER_STATE_DIR = process.env.CCDM_REMINDER_STATE_DIR || path.join(stateRoot(), "conversation-reminders");
 const REGISTRY_PATH = path.join(REMINDER_PROJECT_ROOT, "registry.json");
+const ROOT_AGENT_MESSAGES = ROOT && isRootAgentMessagesEnabled(REGISTRY_PATH);
 const LAUNCH_ID = process.env.CCDM_CLAUDE_LAUNCH_ID || "";
 const capabilityPath = path.join(REMINDER_STATE_DIR, "capabilities", `${process.env.CCDM_CLAUDE_PROJECT || ""}.json`);
 // With the pid, names this process in its marker. Null on POSIX, where the pid alone does.
@@ -449,7 +457,7 @@ if (!ROOT && !THREAD) {
   };
 }
 
-if (!ROOT) {
+if (!ROOT || ROOT_AGENT_MESSAGES) {
   TOOLS.send_agent_request = {
     description: AGENT_MESSAGE_TOOLS.send_agent_request.description,
     properties: AGENT_MESSAGE_TOOLS.send_agent_request.properties,
@@ -528,7 +536,7 @@ function senderMeta(author) {
 function notification(kind, event) {
   if (kind === "agent_message") {
     const party = event.from || event.target;
-    const chatId = event.post?.channel_id || (THREAD ? THREAD_ID : scope.channel_id);
+    const chatId = event.post?.channel_id || (ROOT ? scope.root_channels?.[0] : THREAD ? THREAD_ID : scope.channel_id);
     const content = event.text || (event.kind === "notice" && event.outcome ? `Agent Request ${event.request_id} ${event.outcome}` : "");
     return {
       content,
@@ -672,7 +680,8 @@ function main() {
   }) : null;
   const router = new RouterClient({ project, key, role: ROOT ? "root" : THREAD ? "thread" : "project",
     ...(THREAD ? { threadId: THREAD_ID, provider: process.env.CCDM_THREAD_PROVIDER || "claude" } : {}),
-    ...(!ROOT ? { capabilities: ["agent_messages"] } : {}),
+    ...(ROOT ? { provider: "claude" } : {}),
+    ...(!ROOT || ROOT_AGENT_MESSAGES ? { capabilities: ["agent_messages"] } : {}),
     ...(fallback ? { beforeHello: () => fallback.release() } : {}) });
   fallback?.watch(router);
   const request = fallback ? fallback.request(router) : (op, args) => router.request(op, args);
@@ -827,7 +836,7 @@ function main() {
   });
   router.on("reaction", deliver("reaction"));
   router.on("agent_message", createAgentDeliveryHandler({
-    shouldIgnore: () => ROOT,
+    shouldIgnore: () => ROOT && !ROOT_AGENT_MESSAGES,
     ack: deliveryId => router.request("agent_message_ack", { delivery_id: deliveryId }),
     deliver: event => {
       pendingAgentMessages.push(event);
@@ -968,7 +977,9 @@ function main() {
         protocolVersion: PROTOCOL_VERSION,
         capabilities: { tools: {}, experimental: { "claude/channel": {} } },
         serverInfo: { name: "ccdm", version: "1.0.0" },
-        instructions: ROOT ? ROOT_INSTRUCTIONS : `${INSTRUCTIONS}\n\n${AGENT_MESSAGE_INSTRUCTIONS}\n\n${RELAY_INSTRUCTIONS}`,
+        instructions: ROOT
+          ? (ROOT_AGENT_MESSAGES ? `${ROOT_INSTRUCTIONS}\n\n${ROOT_AGENT_MESSAGE_INSTRUCTIONS}` : ROOT_INSTRUCTIONS)
+          : `${INSTRUCTIONS}\n\n${AGENT_MESSAGE_INSTRUCTIONS}\n\n${RELAY_INSTRUCTIONS}`,
       } });
     }
     if (method === "notifications/initialized") {

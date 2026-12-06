@@ -145,7 +145,13 @@ function createRouterTransport({ project, role = "project", keyFile, launchDir, 
           primaryChannelId, markerFile: path.join(launchDir, "emergency.json"),
           onMessage: (event) => messageHandler?.(toMessage(event)), log: (line) => console.error(line),
         });
-        router = new RouterClient({ key, role: "root", beforeHello: () => fallback.release() });
+        router = new RouterClient({
+          key,
+          role: "root",
+          provider,
+          capabilities,
+          beforeHello: () => fallback.release(),
+        });
         fallback.watch(router);
         request = fallback.request(router);
       } else if (role === "thread") {
@@ -158,7 +164,7 @@ function createRouterTransport({ project, role = "project", keyFile, launchDir, 
       router.on("message", (event) => messageHandler?.(toMessage(event)));
       router.on("command", (event) => messageHandler?.(toMessage(event, `/${event.command}`)));
       router.on("reaction", (event) => reactionHandler?.(toReaction(event)));
-      if (!root) {
+      if (!root || (Array.isArray(capabilities) && capabilities.includes("agent_messages"))) {
         router.on("agent_message", (event) => agentMessageHandler?.(event));
       }
       // The client validates the change (this project, a channel) before it

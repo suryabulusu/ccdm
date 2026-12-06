@@ -152,8 +152,8 @@ Triggers: `agent messages`, `allow agent messages`, `accept agent messages`, `re
 4. List Grants and Accepts (optionally filtered by one project across both, with `--json` for structured output including Accepts):
    `scripts/ccdm agent-messages list [<project>] [--json]`
    Grants print as `from -> to`, Accepts print as `from => to (accept)`, and unregistered local targets or unknown peer labels are flagged `(stale)`.
-5. Show or update the global allow-all policy (`agent_message_policy.allow_all_local` / `allow_all_peers`; guest-enabled projects require owner click-to-approve in Discord when a guest triggers a policy-allowed request):
-   `scripts/ccdm agent-messages policy [--local on|off] [--peers on|off] [--all on|off] [--json]`
+5. Show or update the global allow-all policy (`agent_message_policy.allow_all_local` / `allow_all_peers` / `allow_root`; guest-enabled projects require owner click-to-approve in Discord when a guest triggers a policy-allowed request):
+   `scripts/ccdm agent-messages policy [--local on|off] [--peers on|off] [--root on|off] [--all on|off] [--json]`
 
 Never edit `agent_message_targets` or `agent_message_accepts` in `registry.json` by hand, and project sessions never edit Grants or Accepts. The command uses the shared registry lock, and the Router hot-reloads the change on the next send and `list_agent_targets` with no Router or session restart. See `patterns/manage-agent-message-grants.md`.
 

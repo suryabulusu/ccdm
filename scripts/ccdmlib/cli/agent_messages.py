@@ -48,7 +48,7 @@ _VALID_POST_SIDES = frozenset(("sender", "receiver"))
 _VALID_DELIVERY_KINDS = frozenset(("request", "reply", "notice"))
 _VALID_PEER_MARK_DIRECTIONS = frozenset(("placed", "received"))
 _VALID_APPROVAL_DECISIONS = frozenset(("approved", "denied", "expired", "failed"))
-_POLICY_KEYS = ("allow_all_local", "allow_all_peers")
+_POLICY_KEYS = ("allow_all_local", "allow_all_peers", "allow_root")
 _BAD_PEER_PROJECT_RE = re.compile(r"[\s/]")
 
 
@@ -301,7 +301,7 @@ def _is_stale_peer_pair(raw: str, recorded_peers: Set[str], own_label: Optional[
 def _read_policy(data: Dict[str, Any]) -> Dict[str, bool]:
     raw = data.get("agent_message_policy")
     if raw is None:
-        return {"allow_all_local": False, "allow_all_peers": False}
+        return {"allow_all_local": False, "allow_all_peers": False, "allow_root": False}
     if not isinstance(raw, dict):
         raise CommandError("agent_message_policy must be an object")
     for key, value in raw.items():
@@ -312,6 +312,7 @@ def _read_policy(data: Dict[str, Any]) -> Dict[str, bool]:
     return {
         "allow_all_local": bool(raw.get("allow_all_local", False)),
         "allow_all_peers": bool(raw.get("allow_all_peers", False)),
+        "allow_root": bool(raw.get("allow_root", False)),
     }
 
 
@@ -322,13 +323,14 @@ def _parse_on_off(value: Optional[str]) -> Optional[bool]:
 
 
 def _policy(args: argparse.Namespace) -> int:
-    if args.all is not None and (args.local is not None or args.peers is not None):
-        fail("--all cannot be combined with --local or --peers")
+    if args.all is not None and (args.local is not None or args.peers is not None or args.root is not None):
+        fail("--all cannot be combined with --local, --peers, or --root")
 
     want_local = _parse_on_off(args.all if args.all is not None else args.local)
     want_peers = _parse_on_off(args.all if args.all is not None else args.peers)
+    want_root = _parse_on_off(args.all if args.all is not None else args.root)
 
-    if want_local is None and want_peers is None:
+    if want_local is None and want_peers is None and want_root is None:
         data, _ = _read_registry_data()
         try:
             current = _read_policy(data)
@@ -339,22 +341,26 @@ def _policy(args: argparse.Namespace) -> int:
             return 0
         print(
             f"allow_all_local: {'on' if current['allow_all_local'] else 'off'}\n"
-            f"allow_all_peers: {'on' if current['allow_all_peers'] else 'off'}"
+            f"allow_all_peers: {'on' if current['allow_all_peers'] else 'off'}\n"
+            f"allow_root: {'on' if current['allow_root'] else 'off'}"
         )
         return 0
 
     result: Dict[str, bool] = {}
     guest_projects: List[str] = []
     missing_peer_setup = False
+    root_turned_on = False
 
     def apply(registry: Dict[str, Any]) -> None:
-        nonlocal result, guest_projects, missing_peer_setup
+        nonlocal result, guest_projects, missing_peer_setup, root_turned_on
         current = _read_policy(registry)
         updated = {
             "allow_all_local": current["allow_all_local"] if want_local is None else want_local,
             "allow_all_peers": current["allow_all_peers"] if want_peers is None else want_peers,
+            "allow_root": current["allow_root"] if want_root is None else want_root,
         }
         result = updated
+        root_turned_on = updated["allow_root"] and not current["allow_root"]
         projects = registry.get("projects")
         if isinstance(projects, dict):
             guest_projects = sorted(
@@ -373,7 +379,7 @@ def _policy(args: argparse.Namespace) -> int:
         missing_peer_setup = not (has_label and has_peers and has_peer_channel)
         if updated == current and ("agent_message_policy" in registry or any(updated.values())):
             raise NoChange()
-        if not updated["allow_all_local"] and not updated["allow_all_peers"]:
+        if not any(updated.values()):
             if "agent_message_policy" not in registry:
                 raise NoChange()
             registry.pop("agent_message_policy", None)
@@ -388,7 +394,8 @@ def _policy(args: argparse.Namespace) -> int:
     status_prefix = "Updated Agent Message policy" if changed else "Agent Message policy unchanged"
     print(
         f"{status_prefix}: allow_all_local={'on' if result['allow_all_local'] else 'off'}, "
-        f"allow_all_peers={'on' if result['allow_all_peers'] else 'off'}"
+        f"allow_all_peers={'on' if result['allow_all_peers'] else 'off'}, "
+        f"allow_root={'on' if result['allow_root'] else 'off'}"
     )
     if result["allow_all_local"] or result["allow_all_peers"]:
         if guest_projects:
@@ -396,6 +403,13 @@ def _policy(args: argparse.Namespace) -> int:
             print(
                 f"Note: projects with guests ({names}) require owner approval in Discord "
                 "whenever a guest triggers a policy-allowed Agent Request.",
+                file=sys.stderr,
+            )
+    if result["allow_root"]:
+        if root_turned_on:
+            print(
+                "Note: restart root (`scripts/ccdm restart-root`) if it started before allow_root was enabled "
+                "so its session exposes Agent Message tools.",
                 file=sys.stderr,
             )
     if result["allow_all_peers"]:
@@ -458,10 +472,11 @@ def _list(args: argparse.Namespace) -> int:
     if args.as_json:
         print(json.dumps(rows, indent=2, ensure_ascii=False))
         return 0
-    if policy["allow_all_local"] or policy["allow_all_peers"]:
+    if policy["allow_all_local"] or policy["allow_all_peers"] or policy["allow_root"]:
         print(
             f"policy: allow_all_local={'on' if policy['allow_all_local'] else 'off'}, "
-            f"allow_all_peers={'on' if policy['allow_all_peers'] else 'off'}"
+            f"allow_all_peers={'on' if policy['allow_all_peers'] else 'off'}, "
+            f"allow_root={'on' if policy['allow_root'] else 'off'}"
         )
     for row in rows:
         suffix = " (stale)" if row["stale"] else ""
@@ -1156,11 +1171,12 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     listing.set_defaults(func=_list)
     policy_parser = verbs.add_parser(
         "policy",
-        help="Show or update global allow-all Agent Message policies (local and/or peers).",
+        help="Show or update global allow-all Agent Message policies (local, peers, and/or root).",
     )
     policy_parser.add_argument("--local", choices=("on", "off"), help="Allow all local channels and threads to message each other.")
     policy_parser.add_argument("--peers", choices=("on", "off"), help="Allow cross-machine Agent Messages with all configured Peer Machines.")
-    policy_parser.add_argument("--all", choices=("on", "off"), help="Turn both local and peer allow-all policies on or off together.")
+    policy_parser.add_argument("--root", choices=("on", "off"), help="Include the root agent in local and peer allow-all Agent Messages.")
+    policy_parser.add_argument("--all", choices=("on", "off"), help="Turn local, peer, and root allow-all policies on or off together.")
     policy_parser.add_argument("--json", dest="as_json", action="store_true", help="Print JSON output.")
     policy_parser.set_defaults(func=_policy)
     log_parser = verbs.add_parser("log", help="Print Agent Message exchange history from the Router ledger.")

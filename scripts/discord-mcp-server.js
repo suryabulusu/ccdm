@@ -9,6 +9,7 @@ const {
   formatAgentReplyResult,
   formatAgentRequestResult,
   formatAgentTargets,
+  isRootAgentMessagesEnabled,
   requestAgentIdempotent: requestAgentIdempotentShared,
 } = require("./agent-messages-session.js");
 const reminderAdapter = require("./conversation-reminder-adapter.js");
@@ -36,6 +37,8 @@ const DISCORD_GLOBAL_USER_IDS = new Set(
 // channel scope, and the turn's channel grant still applies.
 const ROUTER_KEY_FILE = process.env.CCDM_ROUTER_KEY_FILE;
 const ROUTER_ROOT = Boolean(ROUTER_KEY_FILE) && process.env.CCDM_ROUTER_ROLE === "root";
+const REGISTRY_PATH = path.join(process.env.CCDM_REMINDER_PROJECT_ROOT || path.dirname(__dirname), "registry.json");
+const ROOT_AGENT_MESSAGES = ROUTER_ROOT && isRootAgentMessagesEnabled(REGISTRY_PATH);
 const ROUTER_PROJECT = process.env.CCDM_CODEX_PROJECT;
 // A Codex Thread Conversation's tools act in its thread, as the `thread` role.
 const ROUTER_THREAD_ID = ROUTER_ROOT ? "" : process.env.CCDM_THREAD_ID || "";
@@ -301,8 +304,8 @@ if (!ROUTER_ROOT && !ROUTER_THREAD_ID) {
   });
 }
 
-// Agent Message tools serve channel and thread project sessions; root never has them.
-if (!ROUTER_ROOT) {
+// Agent Message tools serve channel and thread project sessions, plus root when allow_root is enabled.
+if (!ROUTER_ROOT || ROOT_AGENT_MESSAGES) {
   for (const tool of Object.values(AGENT_MESSAGE_TOOLS)) {
     ALL_TOOLS.push({
       name: tool.name,
@@ -409,7 +412,7 @@ async function routerContextPct() {
 
 async function handleToolCall(name, args) {
   if (name === "send_agent_request") {
-    if (ROUTER_ROOT) throw new Error(`Unknown tool: ${name}`);
+    if (ROUTER_ROOT && !ROOT_AGENT_MESSAGES) throw new Error(`Unknown tool: ${name}`);
     const { target, text, timeout_minutes, scope_token } = args;
     requireScopeToken(scope_token);
     const result = await requestAgentIdempotent("agent_request", {
@@ -421,7 +424,7 @@ async function handleToolCall(name, args) {
     return formatAgentRequestResult(result);
   }
   if (name === "send_agent_reply") {
-    if (ROUTER_ROOT) throw new Error(`Unknown tool: ${name}`);
+    if (ROUTER_ROOT && !ROOT_AGENT_MESSAGES) throw new Error(`Unknown tool: ${name}`);
     const { request_id, text, scope_token } = args;
     requireScopeToken(scope_token);
     const result = await requestAgentIdempotent("agent_reply", {
@@ -432,7 +435,7 @@ async function handleToolCall(name, args) {
     return formatAgentReplyResult(result);
   }
   if (name === "list_agent_targets") {
-    if (ROUTER_ROOT) throw new Error(`Unknown tool: ${name}`);
+    if (ROUTER_ROOT && !ROOT_AGENT_MESSAGES) throw new Error(`Unknown tool: ${name}`);
     return formatAgentTargets(await requestAgentOp("agent_targets", {}));
   }
 

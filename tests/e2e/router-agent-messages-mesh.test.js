@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { createRequire } from "node:module";
 
-import { injectDiscordInteraction, injectDiscordMessage, injectDiscordReaction } from "./support/bridge.js";
+import { bridgeChildEnv, injectDiscordInteraction, injectDiscordMessage, injectDiscordReaction } from "./support/bridge.js";
 import {
   PEER_CHANNEL_ID,
   WIN_BOT_ID,
@@ -25,11 +26,12 @@ import {
   startRouter,
   waitFor,
   writeProjectKey,
+  writeRootKey,
   writeThreadKey,
 } from "./support/router.js";
 import { runScript } from "./support/runner.js";
 import { readState, updateState } from "./support/state.js";
-import { cleanup } from "./support/teardown.js";
+import { cleanup, registerTeardownCallback } from "./support/teardown.js";
 
 const require = createRequire(import.meta.url);
 const {
@@ -137,33 +139,46 @@ test("agent-messages policy CLI updates registry cleanly, prints notes, hot-relo
   });
   await routerWithWebhooks(workspace, ["alpha", "beta"]);
 
-  // Default policy is off/off.
+  // Default policy is off/off/off.
   const initialJson = await runCcdm(workspace, ["agent-messages", "policy", "--json"]);
   assert.equal(initialJson.exitCode, 0, initialJson.stderr);
-  assert.deepEqual(JSON.parse(initialJson.stdout), { allow_all_local: false, allow_all_peers: false });
+  assert.deepEqual(JSON.parse(initialJson.stdout), {
+    allow_all_local: false,
+    allow_all_peers: false,
+    allow_root: false,
+  });
 
-  // Combining --all with --local fails cleanly.
+  // Combining --all with --local or --root fails cleanly.
   const badFlags = await runCcdm(workspace, ["agent-messages", "policy", "--all", "on", "--local", "off"]);
   assert.notEqual(badFlags.exitCode, 0);
   assert.match(badFlags.stderr, /--all cannot be combined/);
+  const badRootFlags = await runCcdm(workspace, ["agent-messages", "policy", "--all", "on", "--root", "off"]);
+  assert.notEqual(badRootFlags.exitCode, 0);
+  assert.match(badRootFlags.stderr, /--all cannot be combined/);
 
-  // Turn --all on: updates registry, prints guest & peer setup notes, shows in list & router status.
+  // Turn --all on: updates registry, prints guest, root restart & peer setup notes, shows in list & router status.
   const enableAll = await runCcdm(workspace, ["agent-messages", "policy", "--all", "on"]);
   assert.equal(enableAll.exitCode, 0, enableAll.stderr);
-  assert.match(enableAll.stdout, /Updated Agent Message policy: allow_all_local=on, allow_all_peers=on/);
+  assert.match(enableAll.stdout, /Updated Agent Message policy: allow_all_local=on, allow_all_peers=on, allow_root=on/);
   assert.match(enableAll.stderr, /alpha/);
   assert.match(enableAll.stderr, /owner approval/i);
+  assert.match(enableAll.stderr, /restart-root/);
   assert.match(enableAll.stderr, /Peer Channel/);
 
   // Idempotent repeat reports unchanged.
   const repeat = await runCcdm(workspace, ["agent-messages", "policy", "--all", "on", "--json"]);
   assert.equal(repeat.exitCode, 0, repeat.stderr);
-  assert.deepEqual(JSON.parse(repeat.stdout), { changed: false, allow_all_local: true, allow_all_peers: true });
+  assert.deepEqual(JSON.parse(repeat.stdout), {
+    changed: false,
+    allow_all_local: true,
+    allow_all_peers: true,
+    allow_root: true,
+  });
 
   // `agent-messages list` prints policy banner in text mode, keeps --json strictly an array.
   const listText = await runCcdm(workspace, ["agent-messages", "list"]);
   assert.equal(listText.exitCode, 0, listText.stderr);
-  assert.match(listText.stdout, /policy: allow_all_local=on, allow_all_peers=on/);
+  assert.match(listText.stdout, /policy: allow_all_local=on, allow_all_peers=on, allow_root=on/);
   const listJson = await runCcdm(workspace, ["agent-messages", "list", "--json"]);
   assert.equal(listJson.exitCode, 0, listJson.stderr);
   assert.deepEqual(JSON.parse(listJson.stdout), []);
@@ -173,13 +188,17 @@ test("agent-messages policy CLI updates registry cleanly, prints notes, hot-relo
     const res = await runRouterCli(workspace, ["status", "--json"]);
     if (res.exitCode !== 0) return null;
     const parsed = JSON.parse(res.stdout);
-    return parsed.agent_messages?.policy?.allow_all_local ? parsed : null;
+    return parsed.agent_messages?.policy?.allow_root ? parsed : null;
   }, () => "router status policy hot-reload");
-  assert.deepEqual(statusAfterOn.agent_messages.policy, { allow_all_local: true, allow_all_peers: true });
+  assert.deepEqual(statusAfterOn.agent_messages.policy, {
+    allow_all_local: true,
+    allow_all_peers: true,
+    allow_root: true,
+  });
 
   const statusText = await runRouterCli(workspace, ["status"]);
   assert.equal(statusText.exitCode, 0, statusText.stderr);
-  assert.match(statusText.stdout, /agent message policy: local=on peers=on/);
+  assert.match(statusText.stdout, /agent message policy: local=on peers=on root=on/);
 
   // Invalid `agent_message_policy` in registry.json keeps the last good routing table.
   writeRegistry(workspace, (reg) => {
@@ -192,11 +211,12 @@ test("agent-messages policy CLI updates registry cleanly, prints notes, hot-relo
   assert.deepEqual(JSON.parse(statusAfterInvalid.stdout).agent_messages.policy, {
     allow_all_local: true,
     allow_all_peers: true,
+    allow_root: true,
   });
 
-  // Restore valid registry and turn both off: removes agent_message_policy key cleanly.
+  // Restore valid registry and turn all off: removes agent_message_policy key cleanly.
   writeRegistry(workspace, (reg) => {
-    reg.agent_message_policy = { allow_all_local: true, allow_all_peers: true };
+    reg.agent_message_policy = { allow_all_local: true, allow_all_peers: true, allow_root: true };
   });
   const disableAll = await runCcdm(workspace, ["agent-messages", "policy", "--all", "off"]);
   assert.equal(disableAll.exitCode, 0, disableAll.stderr);
@@ -763,4 +783,298 @@ test("offline owner message does not clear guest taint, and a failed interaction
   }, () => "approval card updated via PATCH fallback");
   assert.equal(approvalButtons(updatedCard).length, 0);
   assert.match(extractMessageText(updatedCard), /Approved/i);
+});
+
+async function queryMcpServerTools(workspace, scriptRelPath, extraEnv) {
+  const child = spawn(process.execPath, [path.join(workspace.repoDir, scriptRelPath)], {
+    cwd: workspace.repoDir,
+    env: bridgeChildEnv(workspace, extraEnv),
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  registerTeardownCallback(() => {
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+  });
+  let stdout = "";
+  let stderr = "";
+  child.stdout.setEncoding("utf8");
+  child.stderr.setEncoding("utf8");
+  child.stdout.on("data", (chunk) => { stdout += chunk; });
+  child.stderr.on("data", (chunk) => { stderr += chunk; });
+  const frames = () => stdout.split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "test", version: "1" } } })}\n`);
+  const initRes = await waitFor(() => frames().find((f) => f.id === 1), () => `init ${scriptRelPath}: ${stderr}`, 8000);
+  child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} })}\n`);
+  const toolsRes = await waitFor(() => frames().find((f) => f.id === 2), () => `tools/list ${scriptRelPath}: ${stderr}`, 8000);
+  child.kill("SIGTERM");
+  return {
+    instructions: initRes.result?.instructions ?? "",
+    tools: (toolsRes.result?.tools ?? []).map((t) => t.name),
+  };
+}
+
+test("allow_root includes local root and cross-machine <peer>:root in Agent Messages, enforces guest approval to root, and exposes root MCP tools only when enabled", async () => {
+  const { workspaceA, workspaceB } = createMacAndWinWorkspaces({
+    macTargets: null,
+    winAccepts: null,
+    macExtra: {
+      root_channels: ["mac-root-channel"],
+      agent_message_policy: { allow_all_local: true, allow_all_peers: true, allow_root: false },
+    },
+    winExtra: {
+      root_channels: ["win-root-channel"],
+      agent_message_policy: { allow_all_local: true, allow_all_peers: true, allow_root: true },
+    },
+    macProjects: {
+      guestproj: {
+        channel_id: "guestproj-channel",
+        type: "claude",
+        transport: "router",
+        guest_user_ids: ["guest-1"],
+      },
+    },
+  });
+  writeProjectKey(workspaceA, "alpha", "alpha-key");
+  writeProjectKey(workspaceA, "guestproj", "guestproj-key");
+  writeRootKey(workspaceA, "mac-root-key");
+  writeProjectKey(workspaceB, "beta-win", "beta-win-key");
+  writeRootKey(workspaceB, "win-root-key");
+  await ensureWebhooks(workspaceA, ["alpha", "guestproj"]);
+  await ensureWebhooks(workspaceB, ["beta-win"]);
+
+  await startRouter(workspaceA);
+  await startRouter(workspaceB);
+
+  const alpha = await connectAgentProject(workspaceA, "alpha", "alpha-key");
+  const guestproj = await connectAgentProject(workspaceA, "guestproj", "guestproj-key");
+  const macRoot = await rawClient(workspaceA, {
+    role: "root",
+    key: "mac-root-key",
+    provider: "claude",
+    capabilities: ["agent_messages"],
+  });
+  assert.equal(macRoot.hello.type, "hello_ok");
+  const winRoot = await rawClient(workspaceB, {
+    role: "root",
+    key: "win-root-key",
+    provider: "gemini",
+    capabilities: ["agent_messages"],
+  });
+  assert.equal(winRoot.hello.type, "hello_ok");
+  const betaWin = await connectAgentProject(workspaceB, "beta-win", "beta-win-key");
+
+  // With allow_root=false on Mac: root ops get forbidden, and targeting root or win:root gets not_granted.
+  const rootForbidden = await macRoot.request("agent_targets");
+  assert.equal(rootForbidden.ok, false);
+  assert.equal(rootForbidden.error.code, "forbidden");
+  const toLocalRootDenied = await alpha.request("agent_request", {
+    target: "root",
+    text: "Denied before allow_root",
+    idempotency_key: "root-denied-1",
+  });
+  assert.equal(toLocalRootDenied.ok, false);
+  assert.equal(toLocalRootDenied.error.code, "not_granted");
+  const toWinRootDenied = await alpha.request("agent_request", {
+    target: "win:root",
+    text: "Denied before allow_root",
+    idempotency_key: "root-denied-2",
+  });
+  assert.equal(toWinRootDenied.ok, false);
+  assert.equal(toWinRootDenied.error.code, "not_granted");
+
+  // Enable allow_root on Mac via CLI (hot-reloads into Router).
+  const enableRoot = await runCcdm(workspaceA, ["agent-messages", "policy", "--root", "on"]);
+  assert.equal(enableRoot.exitCode, 0, enableRoot.stderr);
+  assert.match(enableRoot.stderr, /restart-root/);
+  await waitFor(async () => {
+    const t = await macRoot.request("agent_targets");
+    return t.ok;
+  }, () => "macRoot agent_targets enabled after hot-reload");
+
+  // list_agent_targets: alpha sees root (channel_live: true); macRoot sees alpha, guestproj, win:* (never root).
+  const alphaTargets = await alpha.request("agent_targets");
+  assert.equal(alphaTargets.ok, true);
+  assert.deepEqual(
+    alphaTargets.result.targets.find((t) => t.project === "root"),
+    { project: "root", channel_live: true, threads: [] },
+  );
+  const rootTargets = await macRoot.request("agent_targets");
+  assert.equal(rootTargets.ok, true);
+  assert.equal(rootTargets.result.targets.some((t) => t.project === "root"), false);
+  assert.ok(rootTargets.result.targets.some((t) => t.project === "alpha" && t.channel_live === true));
+  assert.ok(rootTargets.result.targets.some((t) => t.project === "win:*" && t.wildcard === true));
+
+  // Self-send root -> root is not_granted, and root/thread is unknown_target.
+  const selfRoot = await macRoot.request("agent_request", {
+    target: "root",
+    text: "Self",
+    idempotency_key: "root-self",
+  });
+  assert.equal(selfRoot.ok, false);
+  assert.equal(selfRoot.error.code, "not_granted");
+  const rootThread = await alpha.request("agent_request", {
+    target: "root/some-thread",
+    text: "No root threads",
+    idempotency_key: "root-thread",
+  });
+  assert.equal(rootThread.ok, false);
+  assert.equal(rootThread.error.code, "unknown_target");
+
+  // 1. Local project -> root round-trip (bot-authored cards in mac-root-channel, no webhook needed!).
+  const toRoot = await alpha.request("agent_request", {
+    target: "root",
+    text: "Please check session status for beta",
+    idempotency_key: "alpha-to-root-1",
+  });
+  assert.equal(toRoot.ok, true, JSON.stringify(toRoot));
+  const rootReceived = await waitFor(
+    () => macRoot.events.find((e) => e.event === "agent_message" && e.request_id === toRoot.result.request_id),
+    () => `macRoot received: ${JSON.stringify(macRoot.events)}`,
+  );
+  assert.equal(rootReceived.text, "Please check session status for beta");
+  const rootReply = await macRoot.request("agent_reply", {
+    request_id: toRoot.result.request_id,
+    text: "beta is running and healthy",
+    idempotency_key: "root-reply-1",
+  });
+  assert.equal(rootReply.ok, true, JSON.stringify(rootReply));
+  await waitFor(
+    () => alpha.events.find((e) => e.event === "agent_message" && e.kind === "reply" && e.request_id === toRoot.result.request_id),
+    () => `alpha got root reply: ${JSON.stringify(alpha.events)}`,
+  );
+
+  // 2. Local root -> alpha round-trip (bot-authored sender card in mac-root-channel + link edit).
+  const fromRoot = await macRoot.request("agent_request", {
+    target: "alpha",
+    text: "Status ping from root",
+    idempotency_key: "root-to-alpha-1",
+  });
+  assert.equal(fromRoot.ok, true, JSON.stringify(fromRoot));
+  await waitFor(
+    () => alpha.events.find((e) => e.event === "agent_message" && e.request_id === fromRoot.result.request_id),
+    () => `alpha received from root: ${JSON.stringify(alpha.events)}`,
+  );
+  const alphaReplyToRoot = await alpha.request("agent_reply", {
+    request_id: fromRoot.result.request_id,
+    text: "alpha is green",
+    idempotency_key: "alpha-reply-to-root-1",
+  });
+  assert.equal(alphaReplyToRoot.ok, true, JSON.stringify(alphaReplyToRoot));
+  await waitFor(
+    () => macRoot.events.find((e) => e.event === "agent_message" && e.kind === "reply" && e.request_id === fromRoot.result.request_id),
+    () => `macRoot got alpha reply: ${JSON.stringify(macRoot.events)}`,
+  );
+
+  // 3. Guest-enabled project -> root: guest-tainted turn requires owner approval; owner Approve delivers to root!
+  const guestToRoot = await guestproj.request("agent_request", {
+    target: "root",
+    text: "Guest asking root for status",
+    idempotency_key: "guest-to-root-1",
+  });
+  assert.equal(guestToRoot.ok, true, JSON.stringify(guestToRoot));
+  assert.equal(guestToRoot.result.status, "pending_approval");
+  const guestCard = await waitFor(
+    () => findApprovalCard(workspaceA.stateDir, "guestproj-channel", guestToRoot.result.request_id),
+    () => "guest-to-root approval card",
+  );
+  const [approveBtn] = approvalButtons(guestCard);
+  injectDiscordInteraction(workspaceA, {
+    id: "int-approve-guest-root",
+    token: "tok-approve-guest-root",
+    channelId: "guestproj-channel",
+    messageId: guestCard.id,
+    customId: approveBtn.custom_id,
+    user: { id: OWNER_ID, username: "owner" },
+  });
+  const rootGotGuest = await waitFor(
+    () => macRoot.events.find((e) => e.event === "agent_message" && e.request_id === guestToRoot.result.request_id),
+    () => `macRoot got approved guest request: ${JSON.stringify(macRoot.events)}`,
+  );
+  assert.equal(rootGotGuest.text, "Guest asking root for status");
+
+  // 4. Cross-machine peer: Mac root -> win:root AND Mac root -> win:beta-win both round-trip!
+  const rootToWinRoot = await macRoot.request("agent_request", {
+    target: "win:root",
+    text: "Hey Windows root, check health",
+    idempotency_key: "mac-root-to-win-root-1",
+  });
+  assert.equal(rootToWinRoot.ok, true, JSON.stringify(rootToWinRoot));
+  const winRootReceived = await waitFor(
+    () => winRoot.events.find((e) => e.event === "agent_message" && e.request_id === rootToWinRoot.result.request_id),
+    () => `winRoot received from macRoot: ${JSON.stringify(winRoot.events)}`,
+  );
+  assert.equal(winRootReceived.text, "Hey Windows root, check health");
+  assert.equal(winRootReceived.from.project, "root");
+  assert.equal(winRootReceived.from.machine, "mac");
+
+  const winRootReplied = await winRoot.request("agent_reply", {
+    request_id: rootToWinRoot.result.request_id,
+    text: "Windows root all green",
+    idempotency_key: "win-root-reply-1",
+  });
+  assert.equal(winRootReplied.ok, true, JSON.stringify(winRootReplied));
+  await waitFor(
+    () => macRoot.events.find((e) => e.event === "agent_message" && e.kind === "reply" && e.request_id === rootToWinRoot.result.request_id),
+    () => `macRoot got winRoot reply: ${JSON.stringify(macRoot.events)}`,
+  );
+
+  // Mac root -> win:beta-win works too.
+  const rootToWinProj = await macRoot.request("agent_request", {
+    target: "win:beta-win",
+    text: "Mac root checking win beta",
+    idempotency_key: "mac-root-to-beta-win-1",
+  });
+  assert.equal(rootToWinProj.ok, true, JSON.stringify(rootToWinProj));
+  await waitFor(
+    () => betaWin.events.find((e) => e.event === "agent_message" && e.request_id === rootToWinProj.result.request_id),
+    () => `betaWin received from macRoot: ${JSON.stringify(betaWin.events)}`,
+  );
+
+  // Two-sided allow_root: disabling allow_root on Win refuses win:root with not_accepted!
+  const disableWinRoot = await runCcdm(workspaceB, ["agent-messages", "policy", "--root", "off"]);
+  assert.equal(disableWinRoot.exitCode, 0, disableWinRoot.stderr);
+  await waitFor(async () => {
+    const res = await runRouterCli(workspaceB, ["status", "--json"]);
+    return JSON.parse(res.stdout).agent_messages?.policy?.allow_root === false;
+  }, () => "Win router reloaded allow_root=off");
+
+  const blockedWinRoot = await macRoot.request("agent_request", {
+    target: "win:root",
+    text: "Should be refused by Win",
+    idempotency_key: "mac-root-to-win-root-blocked",
+  });
+  assert.equal(blockedWinRoot.ok, true, JSON.stringify(blockedWinRoot));
+  const winRootRefusal = await waitFor(
+    () => macRoot.events.find((e) => e.event === "agent_message" && e.kind === "notice" && e.outcome === "failed" && e.request_id === blockedWinRoot.result.request_id),
+    () => `macRoot refusal notice: ${JSON.stringify(macRoot.events)}`,
+  );
+  assert.equal(winRootRefusal.code, "not_accepted");
+
+  // 5. Real root MCP servers (Claude channel server & Codex/Gemini discord-mcp-server) expose Agent Message tools when allow_root=true!
+  const rootKeyPath = path.join(workspaceA.routerStateDir, "keys", ".root.key");
+  const claudeRootInfo = await queryMcpServerTools(workspaceA, "scripts/ccdm-channel-server.js", {
+    CCDM_ROUTER_ROLE: "root",
+    CCDM_ROUTER_KEY_FILE: rootKeyPath,
+    CCDM_ROUTER_STATE_DIR: workspaceA.routerStateDir,
+    CCDM_REMINDER_PROJECT_ROOT: workspaceA.repoDir,
+  });
+  assert.ok(claudeRootInfo.tools.includes("send_agent_request"), JSON.stringify(claudeRootInfo.tools));
+  assert.ok(claudeRootInfo.tools.includes("send_agent_reply"), JSON.stringify(claudeRootInfo.tools));
+  assert.ok(claudeRootInfo.tools.includes("list_agent_targets"), JSON.stringify(claudeRootInfo.tools));
+  assert.match(claudeRootInfo.instructions, /routine project session operations/i);
+  assert.match(claudeRootInfo.instructions, /restarting root itself/i);
+
+  const codexRootMcp = await queryMcpServerTools(workspaceA, "scripts/discord-mcp-server.js", {
+    CCDM_ROUTER_ROLE: "root",
+    CCDM_ROUTER_KEY_FILE: rootKeyPath,
+    CCDM_ROUTER_STATE_DIR: workspaceA.routerStateDir,
+    CCDM_REMINDER_PROJECT_ROOT: workspaceA.repoDir,
+    CHANNEL_ID: "mac-root-channel",
+    DISCORD_REPLY_TOKEN: "test-token",
+  });
+  assert.ok(codexRootMcp.tools.includes("send_agent_request"), JSON.stringify(codexRootMcp.tools));
+  assert.ok(codexRootMcp.tools.includes("send_agent_reply"), JSON.stringify(codexRootMcp.tools));
+  assert.ok(codexRootMcp.tools.includes("list_agent_targets"), JSON.stringify(codexRootMcp.tools));
+
+  // No malformed Discord REST requests were sent anywhere during the entire flow.
+  assert.deepEqual(readState(workspaceA.stateDir).fixtures.discord.malformedRequests ?? [], []);
 });

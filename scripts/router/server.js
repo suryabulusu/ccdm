@@ -139,6 +139,9 @@ function createRouterServer({ stateDir, socketPath, getTable, gateway, registry,
     peerChannel,
     log,
     findListener(conversation) {
+      if (conversation.project === "root" && !conversation.thread_id) {
+        return rootSession ?? null;
+      }
       if (conversation.thread_id) {
         const connection = threadSessions.get(conversation.thread_id);
         return connection && connection.route.project === conversation.project ? connection : null;
@@ -271,21 +274,31 @@ function createRouterServer({ stateDir, socketPath, getTable, gateway, registry,
     }
     if (frame.role === "root") {
       if (!keysMatch(await readKey(ROOT_KEY_FILE), frame.key)) return reject("unauthorized", "unknown root key");
+      const rootProvider = PROVIDERS.has(frame.provider) ? frame.provider : "claude";
       Object.assign(connection, {
-        role: "root", route: { project: "root", channel_id: null }, key: frame.key, connectedAt: new Date().toISOString(),
+        role: "root",
+        route: { project: "root", channel_id: null, type: rootProvider },
+        key: frame.key,
+        keyFingerprint: keyFingerprint(frame.key),
+        connectedAt: new Date().toISOString(),
       });
-      // Root's op-only connection (root Codex's scoped MCP server) acts as
+      // Root's op-only connection (root Codex/Gemini's scoped MCP server) acts as
       // root but receives no events and never replaces root's listener.
       if (frame.listener === false) {
         connection.listener = false;
         opConnections.add(connection);
-      } else {
-        if (rootSession) revoke(rootSession, "replaced");
-        rootSession = connection;
+        return send(connection.socket, {
+          type: "hello_ok", v: PROTOCOL_VERSION, scope: { project: "root", root_channels: [...getTable().rootChannels] },
+        });
       }
-      return send(connection.socket, {
+      if (rootSession) revoke(rootSession, "replaced");
+      connection.capabilities = parseCapabilities(frame.capabilities);
+      rootSession = connection;
+      send(connection.socket, {
         type: "hello_ok", v: PROTOCOL_VERSION, scope: { project: "root", root_channels: [...getTable().rootChannels] },
       });
+      agentMessages.onListenerHello(connection);
+      return;
     }
     if (frame.role === "observer") {
       if (!keysMatch(await readKey(OBSERVER_KEY_FILE), frame.key)) return reject("unauthorized", "unknown observer key");

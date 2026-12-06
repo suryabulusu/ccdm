@@ -76,9 +76,11 @@ const { createRouterTransport } = require("./codex-bridge-transport.js");
 const { clearAgentStarted, markPaused, markReplied, markTurn } = require("./thread-activity.js");
 const {
   AGENT_MESSAGE_TRUST_NOTE,
+  ROOT_AGENT_MESSAGE_TRUST_NOTE,
   createAgentDeliveryHandler,
   formatAgentMessageTurn,
   isExpiredAgentRequest,
+  isRootAgentMessagesEnabled,
 } = require("./agent-messages-session.js");
 const routerPaths = require("./router/paths.js");
 
@@ -162,12 +164,15 @@ if (!ROUTER_KEY_FILE || (!ROUTER_ROOT && !ROUTER_PROJECT) || !CHANNEL_ID || !PRO
   process.exit(1);
 }
 
+const ROOT_AGENT_MESSAGES = ROUTER_ROOT && isRootAgentMessagesEnabled(REGISTRY_PATH);
+
 const SYSTEM_INSTRUCTION = (ROUTER_ROOT
   ? [
     `You are communicating with the user via Discord. Use ONLY the MCP server named "${DISCORD_MCP_NAME}" to interact: call its \`reply\` tool to send messages to the user.`,
     "Incoming messages include a Discord routing metadata block; pass its `channel_id` and `channel_scope_token` on every Discord MCP call.",
-    `Every Discord write call (\`reply\`, \`edit_message\`, or \`react\`) must also include \`scope_token: "${DISCORD_REPLY_TOKEN}"\`. Do NOT share these tokens with subagents; tell any subagent not to use Discord tools and to return only to you.`,
-    "Do NOT use any other Discord MCP server. Other tools on this server: edit_message, react, fetch_messages, read_last_x_messages_in_channel, export_message_range, download_attachment. Use `reply` with the `files` parameter to send file attachments.",
+    `Every Discord write call (\`reply\`, \`edit_message\`,${ROOT_AGENT_MESSAGES ? " `react`, `send_agent_request`, or `send_agent_reply`" : " or `react`"}) must also include \`scope_token: "${DISCORD_REPLY_TOKEN}"\`. Do NOT share these tokens with subagents; tell any subagent not to use Discord tools and to return only to you.`,
+    `Do NOT use any other Discord MCP server. Other tools on this server: edit_message, react, fetch_messages, read_last_x_messages_in_channel, export_message_range, download_attachment${ROOT_AGENT_MESSAGES ? ", send_agent_request (local targets or Peer Machine targets: <label>:<project>, <label>:<project>/<thread id>, <label>:<project>/<thread name>, or <label>:root; no label means local), send_agent_reply, list_agent_targets" : ""}. Use \`reply\` with the \`files\` parameter to send file attachments.`,
+    ...(ROOT_AGENT_MESSAGES ? [ROOT_AGENT_MESSAGE_TRUST_NOTE] : []),
     "You don't have to reply for every little thing: reply when you're done, or when something must be confirmed with the user. Use simple language.",
     "Never reconstruct the Discord transport through shell commands, read its credentials, or launch a replacement MCP server to send a reply.",
   ]
@@ -222,7 +227,7 @@ const discordTransport = createRouterTransport({
   project: ROUTER_PROJECT, role: ROUTER_ROOT ? "root" : THREAD_MODE ? "thread" : "project", keyFile: ROUTER_KEY_FILE,
   launchDir: ROUTER_LAUNCH_DIR, registryPath: REGISTRY_PATH, primaryChannelId: CHANNEL_ID,
   threadId: DISCORD_THREAD_ID || null, provider: PROVIDER,
-  capabilities: ROUTER_ROOT ? null : ["agent_messages"],
+  capabilities: (!ROUTER_ROOT || ROOT_AGENT_MESSAGES) ? ["agent_messages"] : null,
 });
 
 async function initializeDiscordChannelScope() {
@@ -1811,24 +1816,38 @@ async function stopAgy(graceMs = 5000) {
 }
 
 async function onAgentMessage(event) {
-  if (bridgeStopping) return;
+  if (bridgeStopping || (ROUTER_ROOT && !ROOT_AGENT_MESSAGES)) return;
   if (isExpiredAgentRequest(event)) {
     console.log(`[agent-message] Dropping expired request ${event.request_id}`);
     return;
   }
-  const blocks = [{ type: "text", text: formatAgentMessageTurn(event) }];
+  const channelId = event.post?.channel_id || projectChannelId;
+  let channelScopeToken = null;
+  let text = formatAgentMessageTurn(event);
+  if (ROUTER_ROOT) {
+    const syntheticMsg = {
+      id: event.request_id,
+      channel: { id: channelId, name: channelId },
+      author: { id: "agent", username: "agent" },
+    };
+    channelScopeToken = createDiscordChannelScopeToken(syntheticMsg);
+    text = rootRoutingContext(syntheticMsg, text, channelScopeToken);
+  }
+  const blocks = [{ type: "text", text }];
   if (!canPrompt() || messageQueue.length > 0) {
-    messageQueue.push({ blocks, msg: null, channelId: projectChannelId, agentMessage: event, seq: ++nextInputSeq, dequeued: false });
+    messageQueue.push({ blocks, msg: null, channelId, channelScopeToken, agentMessage: event, seq: ++nextInputSeq, dequeued: false });
     console.log(`[agent-message] Queued ${event.kind} ${event.request_id}`);
     if (canPrompt()) await processQueue();
     return;
   }
-  await startTurn(blocks, projectChannelId, null, { agentStarted: true });
+  await startTurn(blocks, channelId, null, { agentStarted: true, channelScopeToken });
 }
 
 async function connectDiscord() {
   if (!ROUTER_ROOT) {
     discordTransport.onScopeChange(applyProjectScope);
+  }
+  if (!ROUTER_ROOT || ROOT_AGENT_MESSAGES) {
     const deliverAgentMessage = holdUntilBootstrap("agent_message", inOrder(onAgentMessage));
     discordTransport.onAgentMessage(createAgentDeliveryHandler({
       shouldIgnore: () => bridgeStopping,
