@@ -563,6 +563,8 @@ function discordMcpServer() {
     ...(ROUTER_ROOT
       ? {
         CCDM_ROUTER_ROLE: "root",
+        CCDM_ROOT_PROVIDER: PROVIDER,
+        ...(process.env.CCDM_REGISTRY_PATH ? { CCDM_REGISTRY_PATH: process.env.CCDM_REGISTRY_PATH } : {}),
         DISCORD_CHANNEL_OVERRIDE: "1",
         DISCORD_CHANNEL_SCOPE_FILE: discordChannelScopeFile,
         DISCORD_CHANNEL_SCOPE_SECRET,
@@ -988,7 +990,7 @@ async function finalizeTurn(turn, outcome, errorText) {
     await turn.contextChain;
     const context = activeReminderContext;
     const quiet = bridgeStopping || sessionResetting;
-    if (!turn.suppress && !quiet && outcome === "completed" && !turnReplyAttempted(turn) && TEXT_REPLY_FALLBACK && turn.text.trim()) {
+    if (!turn.suppress && !quiet && outcome === "completed" && !turnReplyAttempted(turn) && TEXT_REPLY_FALLBACK && !(ROUTER_ROOT && turn.agentStarted) && turn.text.trim()) {
       try {
         const sent = await sendToDiscord(turn.text.trim(), turn.channelId || projectChannelId);
         if (sent.length) markReplied(THREAD_ACTIVITY_FILE);
@@ -1209,7 +1211,10 @@ async function processQueue() {
   if (messageQueue[0].agentMessage) {
     const item = messageQueue.shift();
     item.dequeued = true;
-    await startTurn(item.blocks, item.channelId, null, { agentStarted: true });
+    await startTurn(item.blocks, item.channelId, null, {
+      agentStarted: true,
+      channelScopeToken: item.channelScopeToken ?? null,
+    });
     return;
   }
   // Root messages can arrive from different channels or authors, each with its

@@ -1574,7 +1574,13 @@ async function writeDiscordMcpConfig(mcpName) {
         // holds no Discord token.
         CCDM_ROUTER_KEY_FILE: ROUTER_KEY_FILE,
         CCDM_ROUTER_STATE_DIR: routerPaths.stateDir(),
-        ...(ROUTER_ROOT ? { CCDM_ROUTER_ROLE: "root" } : { CCDM_CODEX_PROJECT: ROUTER_PROJECT }),
+        ...(ROUTER_ROOT
+          ? {
+            CCDM_ROUTER_ROLE: "root",
+            CCDM_ROOT_PROVIDER: "codex",
+            ...(process.env.CCDM_REGISTRY_PATH ? { CCDM_REGISTRY_PATH: process.env.CCDM_REGISTRY_PATH } : {}),
+          }
+          : { CCDM_CODEX_PROJECT: ROUTER_PROJECT }),
         ...(THREAD_MODE ? { CCDM_THREAD_ID: DISCORD_THREAD_ID, CCDM_THREAD_PROVIDER: "codex" } : {}),
         CHANNEL_ID,
         DISCORD_REPLY_TOKEN,

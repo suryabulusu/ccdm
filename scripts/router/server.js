@@ -274,7 +274,9 @@ function createRouterServer({ stateDir, socketPath, getTable, gateway, registry,
     }
     if (frame.role === "root") {
       if (!keysMatch(await readKey(ROOT_KEY_FILE), frame.key)) return reject("unauthorized", "unknown root key");
-      const rootProvider = PROVIDERS.has(frame.provider) ? frame.provider : "claude";
+      const rootProvider = PROVIDERS.has(frame.provider)
+        ? frame.provider
+        : (frame.listener === false && rootSession?.route?.type ? rootSession.route.type : "claude");
       Object.assign(connection, {
         role: "root",
         route: { project: "root", channel_id: null, type: rootProvider },

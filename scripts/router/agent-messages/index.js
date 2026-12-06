@@ -910,6 +910,7 @@ function createAgentMessages({
       event,
       acked: false,
     });
+    if (to.project === "root" && !getTable?.()?.agentMessagePolicy?.allow_root) return;
     const listener = findListener(to);
     if (isCapableListener(listener) && listener.keyFingerprint === toLaunch) {
       deliver(listener, event);
@@ -918,7 +919,9 @@ function createAgentMessages({
 
   function onListenerHello(connection) {
     if (!isCapableListener(connection)) return;
-    const acting = conversationOf(resolveSessionRoute(getTable?.(), connection.route));
+    const table = getTable?.() ?? null;
+    if (connection.role === "root" && !table?.agentMessagePolicy?.allow_root) return;
+    const acting = conversationOf(resolveSessionRoute(table, connection.route));
     for (const delivery of deliveries.values()) {
       if (delivery.acked) continue;
       if (delivery.to_launch !== connection.keyFingerprint) continue;

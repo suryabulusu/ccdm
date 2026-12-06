@@ -329,7 +329,12 @@ function routerClient() {
     routerConnection = (async () => {
       const key = (await readFile(ROUTER_KEY_FILE, "utf8")).trim();
       const client = ROUTER_ROOT
-        ? new RouterClient({ key, role: "root", listener: false })
+        ? new RouterClient({
+          key,
+          role: "root",
+          ...(process.env.CCDM_ROOT_PROVIDER ? { provider: process.env.CCDM_ROOT_PROVIDER } : {}),
+          listener: false,
+        })
         : ROUTER_THREAD_ID
         ? new RouterClient({ project: ROUTER_PROJECT, key, role: "thread", threadId: ROUTER_THREAD_ID,
           provider: process.env.CCDM_THREAD_PROVIDER || "codex", listener: false })
