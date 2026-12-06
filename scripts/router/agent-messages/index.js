@@ -86,11 +86,56 @@ function isProjectPublicThread(channel, projectRoute) {
   );
 }
 
+function primaryRootChannelId(table) {
+  if (!table?.rootChannels) return null;
+  for (const id of table.rootChannels) return id;
+  return null;
+}
+
+function rootAgentRoute(table, provider = "claude") {
+  if (!table?.agentMessagePolicy?.allow_root) return null;
+  const channelId = primaryRootChannelId(table);
+  if (!channelId) return null;
+  return {
+    project: "root",
+    type: provider || "claude",
+    channel_id: channelId,
+    remote: false,
+    guests: [],
+    agent_message_targets: new Set(),
+    agent_message_accepts: new Set(),
+  };
+}
+
+function projectOrRootRoute(table, projectName, provider = "claude") {
+  if (projectName === "root") return rootAgentRoute(table, provider);
+  return table?.projects?.get(projectName) ?? null;
+}
+
+function resolveSessionRoute(table, route) {
+  if (!route) return null;
+  if (route.project !== "root") return route;
+  return rootAgentRoute(table, route.type) ?? {
+    ...route,
+    channel_id: primaryRootChannelId(table) ?? route.channel_id,
+    type: route.type || "claude",
+  };
+}
+
 function checkLocalGrant(table, senderRoute, targetProjectRoute) {
   if (!senderRoute || senderRoute.remote || !targetProjectRoute || targetProjectRoute.remote) {
     return { granted: false, viaPolicy: false };
   }
-  if (senderRoute.agent_message_targets.has(targetProjectRoute.project)) {
+  if (senderRoute.project === "root" && targetProjectRoute.project === "root") {
+    return { granted: false, viaPolicy: false };
+  }
+  if (
+    (senderRoute.project === "root" || targetProjectRoute.project === "root")
+    && !table?.agentMessagePolicy?.allow_root
+  ) {
+    return { granted: false, viaPolicy: false };
+  }
+  if (senderRoute.agent_message_targets?.has(targetProjectRoute.project)) {
     return { granted: true, viaPolicy: false };
   }
   if (table?.agentMessagePolicy?.allow_all_local) {
@@ -157,13 +202,13 @@ function isAddressedToCaller(exchange, from) {
 }
 
 function checkOpenExchangeRoutes(table, exchange, from) {
-  const targetRoute = table.projects.get(exchange.to.project);
+  const targetRoute = projectOrRootRoute(table, exchange.to.project, exchange.to.provider);
   if (!targetRoute || targetRoute.remote) return `target project ${exchange.to.project} is no longer registered`;
   if (targetRoute.channel_id !== exchange.to_channel_id || !sameConversation(exchange.to, from)) {
     return `target project ${exchange.to.project} moved to another channel`;
   }
   if (isPeerInbound(exchange)) return null;
-  const senderRoute = table.projects.get(exchange.from.project);
+  const senderRoute = projectOrRootRoute(table, exchange.from.project, exchange.from.provider);
   if (!senderRoute || senderRoute.remote) return `sender project ${exchange.from.project} is no longer registered`;
   if (senderRoute.channel_id !== exchange.from_channel_id) {
     return `sender project ${exchange.from.project} moved to another channel`;
@@ -182,7 +227,7 @@ function normalizeContextPct(value) {
 }
 
 function routeForConversation(table, conversation, expectedChannelId = null) {
-  const projectRoute = table?.projects?.get(conversation.project);
+  const projectRoute = projectOrRootRoute(table, conversation.project, conversation.provider);
   if (!projectRoute || projectRoute.remote) return null;
   if (expectedChannelId && projectRoute.channel_id !== expectedChannelId) return null;
   if (conversation.thread_id) {
@@ -408,8 +453,19 @@ function createAgentMessages({
     return JSON.stringify([op, project, conversationId, launch, key]);
   }
 
-  function idempotencyKeyFor(op, session, key) {
-    return idempotencyKeyFromParts(op, session.route.project, session.route.channel_id, session.keyFingerprint, key);
+  function idempotencyKeyFor(op, session, key, table = null) {
+    const resolved = resolveSessionRoute(table ?? getTable?.(), session.route);
+    return idempotencyKeyFromParts(op, resolved.project, resolved.channel_id, session.keyFingerprint, key);
+  }
+
+  function assertRootAllowed(ctx) {
+    if (ctx.session.role !== "root") return;
+    if (!ctx.table?.agentMessagePolicy?.allow_root) {
+      throw new OpError("forbidden", "agent messages are not enabled for root");
+    }
+    if (!primaryRootChannelId(ctx.table)) {
+      throw new OpError("forbidden", "root has no configured root_channels");
+    }
   }
 
   function pruneExpiredIdempotency(now) {
@@ -624,10 +680,11 @@ function createAgentMessages({
     return Boolean(channel?.archived);
   }
 
-  async function resolveConversation(route) {
-    if (!route.thread_id) return conversationOf(route);
-    const channel = await fetchChannel(route.thread_id);
-    return conversationOf(route, channelName(channel));
+  async function resolveConversation(route, table = null) {
+    const resolved = resolveSessionRoute(table ?? getTable?.(), route);
+    if (!resolved.thread_id) return conversationOf(resolved);
+    const channel = await fetchChannel(resolved.thread_id);
+    return conversationOf(resolved, channelName(channel));
   }
 
   async function resolveTarget(ctx, senderRoute, rawTarget) {
@@ -673,7 +730,8 @@ function createAgentMessages({
 
     if (targetHead.includes(":")) {
       if (!senderRoute || senderRoute.remote) return deny();
-      const pair = parsePeerPair(targetHead);
+      const allowRootPeers = Boolean(ctx.table.agentMessagePolicy?.allow_root && ctx.table.agentMessagePolicy?.allow_all_peers);
+      const pair = parsePeerPair(targetHead, { allowRoot: allowRootPeers });
       if (!pair) return deny();
       const ownBotId = ctx.bot?.id ?? ctx.discord?.client?.user?.id ?? null;
       if (!ctx.table.machineLabel || !ctx.table.peerChannelId) return deny();
@@ -684,7 +742,7 @@ function createAgentMessages({
       const explicitGrant = senderRoute.agent_message_targets.has(canonical);
       const policyGrant = !explicitGrant && Boolean(ctx.table.agentMessagePolicy?.allow_all_peers);
       if (!explicitGrant && !policyGrant) return deny();
-      if (slash >= 0 && !isValidPeerThreadSpec(targetThreadSpec)) return unknown();
+      if (slash >= 0 && (pair.project === "root" || !isValidPeerThreadSpec(targetThreadSpec))) return unknown();
       const to = {
         project: pair.project,
         provider: null,
@@ -698,7 +756,11 @@ function createAgentMessages({
     if (slash >= 0) {
       const projectName = targetHead;
       const threadSpec = targetThreadSpec;
-      const projectRoute = projectName === "root" ? null : (ctx.table.projects.get(projectName) ?? null);
+      if (projectName === "root") {
+        if (ctx.table.agentMessagePolicy?.allow_root && ctx.table.agentMessagePolicy?.allow_all_local) return unknown();
+        return deny();
+      }
+      const projectRoute = ctx.table.projects.get(projectName) ?? null;
       const grant = checkLocalGrant(ctx.table, senderRoute, projectRoute);
       if (!grant.granted) return deny();
       if (!threadSpec) return unknown();
@@ -742,7 +804,8 @@ function createAgentMessages({
       return { ok: true, to, targetListener: connection, archived: Boolean(channel.archived), viaPolicy: grant.viaPolicy };
     }
 
-    const targetRoute = rawTarget === "root" ? null : (ctx.table.projects.get(rawTarget) ?? null);
+    const rootListener = rawTarget === "root" ? findListener({ project: "root" }) : null;
+    const targetRoute = projectOrRootRoute(ctx.table, rawTarget, rootListener?.route?.type ?? "claude");
     const grant = checkLocalGrant(ctx.table, senderRoute, targetRoute);
     if (!grant.granted) return deny();
     const to = conversationOf(targetRoute);
@@ -847,6 +910,7 @@ function createAgentMessages({
       event,
       acked: false,
     });
+    if (to.project === "root" && !getTable?.()?.agentMessagePolicy?.allow_root) return;
     const listener = findListener(to);
     if (isCapableListener(listener) && listener.keyFingerprint === toLaunch) {
       deliver(listener, event);
@@ -855,7 +919,9 @@ function createAgentMessages({
 
   function onListenerHello(connection) {
     if (!isCapableListener(connection)) return;
-    const acting = conversationOf(connection.route);
+    const table = getTable?.() ?? null;
+    if (connection.role === "root" && !table?.agentMessagePolicy?.allow_root) return;
+    const acting = conversationOf(resolveSessionRoute(table, connection.route));
     for (const delivery of deliveries.values()) {
       if (delivery.acked) continue;
       if (delivery.to_launch !== connection.keyFingerprint) continue;
@@ -1269,7 +1335,7 @@ function createAgentMessages({
 
     try {
       const posted = await postRecord(context, {
-        mode: isWebhook ? "webhook" : "bot",
+        mode: isWebhook && route?.project !== "root" ? "webhook" : "bot",
         route,
         channelId: conversation.conversation_id,
         card,
@@ -1339,7 +1405,7 @@ function createAgentMessages({
           context,
           route,
           secret: post.secret,
-          fallbackBot: Boolean(post.fallbackBot),
+          fallbackBot: Boolean(post.fallbackBot || route?.project === "root"),
           messageId: post.message_id,
           card,
         });
@@ -1654,6 +1720,7 @@ function createAgentMessages({
       markRequestSide,
       markReplySide,
       routeForConversation,
+      projectOrRootRoute,
       conversationOf,
       isProjectPublicThread,
       isCapableListener,
@@ -1667,7 +1734,7 @@ function createAgentMessages({
     if (isPeerOutbound(exchange)) {
       await peerExchanges.recoverOutboundPeerRequest(exchange, table);
     } else {
-      const targetRoute = table?.projects.get(exchange.to.project);
+      const targetRoute = projectOrRootRoute(table, exchange.to.project, exchange.to.provider);
       if (!targetRoute || targetRoute.remote || targetRoute.channel_id !== exchange.to_channel_id) {
         if (exchange.state === "open") {
           await withDeadline(null, () => failRequest(exchange, `target project ${exchange.to.project} is no longer available`));
@@ -1813,8 +1880,9 @@ function createAgentMessages({
     });
     try {
       const posted = await postRecord(context, {
-        mode: "webhook",
+        mode: senderRoute?.project === "root" ? "bot" : "webhook",
         route: senderRoute,
+        channelId: from.conversation_id,
         card,
         contextPct,
       });
@@ -1857,6 +1925,7 @@ function createAgentMessages({
   }
 
   async function request(ctx, args) {
+    assertRootAllowed(ctx);
     if (!isNonEmptyString(args.target)) throw new OpError("invalid_args", "target is required");
     if (!isNonEmptyString(args.text)) throw new OpError("invalid_args", "text is required");
     if (!isNonEmptyString(args.idempotency_key)) throw new OpError("invalid_args", "idempotency_key is required");
@@ -1865,12 +1934,12 @@ function createAgentMessages({
     }
     assertLedgerAvailable();
 
-    const cacheKey = idempotencyKeyFor("agent_request", ctx.session, args.idempotency_key);
+    const cacheKey = idempotencyKeyFor("agent_request", ctx.session, args.idempotency_key, ctx.table);
     return withIdempotency(cacheKey, async () => {
-      const from = await resolveConversation(ctx.session.route);
+      const from = await resolveConversation(ctx.session.route, ctx.table);
       const fromLaunch = ctx.session.keyFingerprint;
       const targetName = args.target;
-      const senderRoute = ctx.table.projects.get(from.project);
+      const senderRoute = projectOrRootRoute(ctx.table, from.project, from.provider);
       const resolved = await resolveTarget(ctx, senderRoute, targetName);
       if (!resolved.ok) {
         await recordRefusal({
@@ -1932,7 +2001,7 @@ function createAgentMessages({
             code, message, fromLaunch, idempotencyKey: args.idempotency_key,
           });
           recordRate(from.project, Date.now());
-          const sessionRoute = ctx.session.route;
+          const sessionRoute = resolveSessionRoute(ctx.table, ctx.session.route);
           withDeadline(null, () => publishUndelivered({
             requestId, from, to, text: args.text, code,
             senderRoute: sessionRoute, contextPct: args.context_pct,
@@ -2013,7 +2082,7 @@ function createAgentMessages({
         }
 
         const toLaunch = isPeer ? null : targetListener.keyFingerprint;
-        const targetProjectRoute = isPeer ? null : ctx.table.projects.get(to.project);
+        const targetProjectRoute = isPeer ? null : projectOrRootRoute(ctx.table, to.project, to.provider);
         const requestDeliveryId = isPeer ? null : mintId("del");
         const fromMachine = isPeer ? ctx.table.machineLabel : null;
         const peerChannelId = isPeer ? ctx.table.peerChannelId : null;
@@ -2069,7 +2138,7 @@ function createAgentMessages({
         exchanges.set(requestId, exchange);
 
         const guildId = ctx.table.guildId;
-        const sessionRoute = ctx.session.route;
+        const sessionRoute = resolveSessionRoute(ctx.table, ctx.session.route);
         exchange.postReady = withDeadline(null, () => publishRequest(exchange, {
           guildId,
           senderRoute: sessionRoute,
@@ -2086,14 +2155,15 @@ function createAgentMessages({
   }
 
   async function reply(ctx, args) {
+    assertRootAllowed(ctx);
     if (!isNonEmptyString(args.request_id)) throw new OpError("invalid_args", "request_id is required");
     if (!isNonEmptyString(args.text)) throw new OpError("invalid_args", "text is required");
     if (!isNonEmptyString(args.idempotency_key)) throw new OpError("invalid_args", "idempotency_key is required");
     assertLedgerAvailable();
 
-    const cacheKey = idempotencyKeyFor("agent_reply", ctx.session, args.idempotency_key);
+    const cacheKey = idempotencyKeyFor("agent_reply", ctx.session, args.idempotency_key, ctx.table);
     return withIdempotency(cacheKey, async () => {
-      const from = await resolveConversation(ctx.session.route);
+      const from = await resolveConversation(ctx.session.route, ctx.table);
       const fromLaunch = ctx.session.keyFingerprint;
       const exchange = exchanges.get(args.request_id);
       if (!exchange || !isAddressedToCaller(exchange, from)) {
@@ -2215,7 +2285,7 @@ function createAgentMessages({
         const ts = new Date().toISOString();
         const contextPct = normalizeContextPct(args.context_pct);
         const guildId = ctx.table.guildId;
-        const replierRoute = ctx.session.route;
+        const replierRoute = resolveSessionRoute(ctx.table, ctx.session.route);
 
         if (isInboundPeer) {
           const replyText = args.text.trim();
@@ -2294,9 +2364,10 @@ function createAgentMessages({
   }
 
   async function ack(ctx, args) {
+    assertRootAllowed(ctx);
     if (!isNonEmptyString(args.delivery_id)) throw new OpError("invalid_args", "delivery_id is required");
     const delivery = deliveries.get(args.delivery_id);
-    const acting = conversationOf(ctx.session.route);
+    const acting = conversationOf(resolveSessionRoute(ctx.table, ctx.session.route));
     if (
       !delivery
       || !isCapableListener(ctx.session)
@@ -2327,25 +2398,30 @@ function createAgentMessages({
   }
 
   async function targets(ctx) {
-    const senderRoute = ctx.table.projects.get(ctx.session.route.project);
+    assertRootAllowed(ctx);
+    const senderRoute = projectOrRootRoute(ctx.table, ctx.session.route.project, ctx.session.route.type);
     if (!senderRoute || senderRoute.remote) return { targets: [] };
     const ownBotId = ctx.bot?.id ?? ctx.discord?.client?.user?.id ?? null;
     const allowAllLocal = Boolean(ctx.table.agentMessagePolicy?.allow_all_local);
     const allowAllPeers = Boolean(ctx.table.agentMessagePolicy?.allow_all_peers);
+    const allowRoot = Boolean(ctx.table.agentMessagePolicy?.allow_root);
     const list = [];
     const seenLocal = new Set();
     const seenPeer = new Set();
 
     const addLocalTarget = async (targetRoute) => {
-      if (!targetRoute || targetRoute.remote || targetRoute.project === "root" || seenLocal.has(targetRoute.project)) return;
+      if (!targetRoute || targetRoute.remote || seenLocal.has(targetRoute.project)) return;
+      if (targetRoute.project === "root" && (!allowRoot || senderRoute.project === "root")) return;
       seenLocal.add(targetRoute.project);
       const channelListener = findListener({ project: targetRoute.project, conversation_id: targetRoute.channel_id });
       const threads = [];
-      for (const connection of listThreadListeners(targetRoute.project)) {
-        if (!isCapableListener(connection)) continue;
-        const threadId = connection.route.thread_id;
-        const channel = await fetchChannel(threadId);
-        threads.push({ id: threadId, name: channelName(channel) });
+      if (targetRoute.project !== "root") {
+        for (const connection of listThreadListeners(targetRoute.project)) {
+          if (!isCapableListener(connection)) continue;
+          const threadId = connection.route.thread_id;
+          const channel = await fetchChannel(threadId);
+          threads.push({ id: threadId, name: channelName(channel) });
+        }
       }
       list.push({
         project: targetRoute.project,
@@ -2380,6 +2456,10 @@ function createAgentMessages({
       const allProjects = [...ctx.table.projects.values()].sort((a, b) => a.project.localeCompare(b.project));
       for (const targetRoute of allProjects) {
         await addLocalTarget(targetRoute);
+      }
+      if (allowRoot && senderRoute.project !== "root") {
+        const rootListener = findListener({ project: "root" });
+        await addLocalTarget(rootAgentRoute(ctx.table, rootListener?.route?.type ?? "claude"));
       }
     }
 
@@ -3135,7 +3215,7 @@ function createAgentMessages({
         ...(approval.requested_by ? { requested_by: approval.requested_by } : {}),
       });
     }
-    const policyActive = Boolean(policy.allow_all_local || policy.allow_all_peers);
+    const policyActive = Boolean(policy.allow_all_local || policy.allow_all_peers || policy.allow_root);
     return {
       ledger: ledger.health(),
       ...(policyActive
@@ -3143,6 +3223,7 @@ function createAgentMessages({
           policy: {
             allow_all_local: Boolean(policy.allow_all_local),
             allow_all_peers: Boolean(policy.allow_all_peers),
+            allow_root: Boolean(policy.allow_root),
           },
         }
         : {}),
@@ -3163,7 +3244,7 @@ function createAgentMessages({
     if (!table) return;
     for (const exchange of exchanges.values()) {
       if (exchange.state !== "open" || !isPeerInbound(exchange)) continue;
-      const targetRoute = table.projects.get(exchange.to.project);
+      const targetRoute = projectOrRootRoute(table, exchange.to.project, exchange.to.provider);
       let reason = null;
       if (!targetRoute || targetRoute.remote) {
         reason = `target project ${exchange.to.project} is no longer registered`;
@@ -3504,7 +3585,7 @@ function createAgentMessages({
       const expiresAtMs = now + approval.timeout_minutes * minuteMs();
       const expiresAt = new Date(expiresAtMs).toISOString();
       const toLaunch = isPeer ? null : resolved.targetListener.keyFingerprint;
-      const targetProjectRoute = isPeer ? null : latestTable.projects.get(to.project);
+      const targetProjectRoute = isPeer ? null : projectOrRootRoute(latestTable, to.project, to.provider);
       const requestDeliveryId = isPeer ? null : mintId("del");
       const fromMachine = isPeer ? latestTable.machineLabel : null;
       const peerChannelId = isPeer ? latestTable.peerChannelId : null;

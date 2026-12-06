@@ -441,6 +441,14 @@ function createPeerExchanges({
       const to = records.conversationOf(targetRoute);
       return { ok: true, to, targetListener: findListener(to), archived: false };
     }
+    if (targetRoute.project === "root") {
+      return {
+        ok: false,
+        code: "unknown_target",
+        emoji: PEER_MARK_UNKNOWN_TARGET,
+        message: `unknown target: root/${threadSpec}`,
+      };
+    }
     if (isId(threadSpec)) {
       const byId = await fetchChannel(threadSpec);
       if (records.isProjectPublicThread(byId, targetRoute)) {
@@ -667,13 +675,17 @@ function createPeerExchanges({
     }
 
     const table = getTable?.() ?? null;
-    const targetRoute = table?.projects?.get(rawTarget.project) ?? null;
+    const isRootTarget = rawTarget.project === "root";
+    const targetRoute = isRootTarget
+      ? records.projectOrRootRoute(table, "root", findListener({ project: "root" })?.route?.type ?? "claude")
+      : (table?.projects?.get(rawTarget.project) ?? null);
     const acceptKey = `${fromMachine}:${rawFrom.project}`;
     const accepted = Boolean(
       targetRoute
       && !targetRoute.remote
-      && targetRoute.project !== "root"
-      && (targetRoute.agent_message_accepts?.has(acceptKey) || table?.agentMessagePolicy?.allow_all_peers),
+      && (isRootTarget
+        ? (table?.agentMessagePolicy?.allow_root && table?.agentMessagePolicy?.allow_all_peers)
+        : (targetRoute.agent_message_accepts?.has(acceptKey) || table?.agentMessagePolicy?.allow_all_peers)),
     );
     if (!accepted) {
       await refuseInbound({

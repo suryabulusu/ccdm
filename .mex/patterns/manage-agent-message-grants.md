@@ -62,13 +62,14 @@ Project sessions never edit Grants or Accepts, and root never hand-edits `agent_
 
 ### Global allow-all policy (`agent_message_policy`)
 1. Show current policy: `scripts/ccdm agent-messages policy [--json]`.
-2. Toggle local allow-all, peer allow-all, or both:
+2. Toggle local allow-all, peer allow-all, root participation, or all three:
    - `scripts/ccdm agent-messages policy --local on|off`
    - `scripts/ccdm agent-messages policy --peers on|off`
+   - `scripts/ccdm agent-messages policy --root on|off`
    - `scripts/ccdm agent-messages policy --all on|off`
-3. Local allow-all lets every local non-`remote:` channel and thread message any other local non-`remote:` channel or thread (including same-project channel ↔ thread). Peer allow-all lets local projects send to and accept from any configured Peer Machine (two-sided: each receiving Peer Machine also needs `--peers on` or explicit accepts). Root and `remote:` projects remain excluded.
-4. Projects with `guest_user_ids` are not blocked from global allow-all policies: owner turns send immediately, while guest-triggered policy sends pause for owner-only click-to-approve (**✓ Approve** / **✕ Deny**) in Discord.
-5. No Router or session restart is needed: the Router hot-reloads `agent_message_policy` immediately.
+3. Local allow-all lets every local non-`remote:` channel and thread message any other local non-`remote:` channel or thread (including same-project channel ↔ thread). Peer allow-all lets local projects send to and accept from any configured Peer Machine (two-sided: each receiving Peer Machine also needs `--peers on` or explicit accepts). Enabling `--root on` includes `root` (local `root` and cross-machine `<label>:root`; restart root via `scripts/ccdm restart-root` so its session exposes Agent Message tools). `remote:` projects remain excluded.
+4. Projects with `guest_user_ids` are not blocked from global allow-all policies: owner turns send immediately (including to `root`), while guest-triggered policy sends pause for owner-only click-to-approve (**✓ Approve** / **✕ Deny**) in Discord.
+5. No Router restart is needed: the Router hot-reloads `agent_message_policy` immediately.
 
 ## Gotchas
 - Grants and Accepts are one-way: allowing `alpha` to message `win:beta-win` does not let `win:beta-win` send requests to `alpha`, and accepting `win:beta-win` on `alpha` does not grant `alpha` to send to `win:beta-win` (replies to an open request need neither).

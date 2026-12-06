@@ -27,6 +27,7 @@ const AGENT_MESSAGE_LIMIT_KEYS = new Set(Object.keys(DEFAULT_AGENT_MESSAGE_LIMIT
 const DEFAULT_AGENT_MESSAGE_POLICY = Object.freeze({
   allow_all_local: false,
   allow_all_peers: false,
+  allow_root: false,
 });
 const AGENT_MESSAGE_POLICY_KEYS = new Set(Object.keys(DEFAULT_AGENT_MESSAGE_POLICY));
 
@@ -52,14 +53,14 @@ const isPeerLabel = value => typeof value === "string" && PEER_LABEL_RE.test(val
 // The CLI checks digits only on purpose (human input); the Router accepts what the registry already holds.
 const isPeerId = value => (typeof value === "string" && /^[\w-]+$/.test(value)) || (Number.isInteger(value) && value > 0);
 
-function parsePeerPair(value) {
+function parsePeerPair(value, { allowRoot = false } = {}) {
   if (typeof value !== "string") return null;
   const colon = value.indexOf(":");
   if (colon <= 0 || colon !== value.lastIndexOf(":")) return null;
   const label = value.slice(0, colon);
   const project = value.slice(colon + 1);
   if (!isPeerLabel(label)) return null;
-  if (!project || project === "root" || /[\s/]/.test(project)) return null;
+  if (!project || (!allowRoot && project === "root") || /[\s/]/.test(project)) return null;
   return { label, project };
 }
 

@@ -340,8 +340,8 @@ async function status(json = false) {
     } = result.agent_messages;
     console.log(ledger.ok ? "agent messages: ledger ok"
       : `agent messages: ledger unavailable${ledger.error ? ` (${ledger.error})` : ""}`);
-    if (policy && (policy.allow_all_local || policy.allow_all_peers)) {
-      console.log(`agent message policy: local=${policy.allow_all_local ? "on" : "off"} peers=${policy.allow_all_peers ? "on" : "off"}`);
+    if (policy && (policy.allow_all_local || policy.allow_all_peers || policy.allow_root)) {
+      console.log(`agent message policy: local=${policy.allow_all_local ? "on" : "off"} peers=${policy.allow_all_peers ? "on" : "off"} root=${policy.allow_root ? "on" : "off"}`);
     }
     console.log(`open agent requests: ${openRequests.length}`);
     for (const req of openRequests) {

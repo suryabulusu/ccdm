@@ -44,9 +44,11 @@ const { clearAgentStarted, markPaused, markReplied, markTurn } = require("./thre
 const modelInfo = require("./model-info.js");
 const {
   AGENT_MESSAGE_TRUST_NOTE,
+  ROOT_AGENT_MESSAGE_TRUST_NOTE,
   createAgentDeliveryHandler,
   formatAgentMessageTurn,
   isExpiredAgentRequest,
+  isRootAgentMessagesEnabled,
 } = require("./agent-messages-session.js");
 const routerPaths = require("./router/paths.js");
 const { withRegistryLock } = require("./router/registry.js");
@@ -99,6 +101,7 @@ const ROUTER_KEY_FILE = process.env.CCDM_ROUTER_KEY_FILE || "";
 // client, and root channels and allowed users come from the registry.
 const ROUTER_ROOT = process.env.CCDM_ROUTER_ROLE === "root";
 const ROOT_MULTI_CHANNEL = ROUTER_ROOT;
+const ROOT_AGENT_MESSAGES = ROUTER_ROOT && isRootAgentMessagesEnabled(REGISTRY_PATH);
 const ROUTER_PROJECT = ROUTER_ROOT ? "" : process.env.CCDM_CODEX_PROJECT || "";
 // Thread mode (start-thread-session.sh): the bridge serves one Thread
 // Conversation, CHANNEL_ID is that Discord thread, and it says hello as the
@@ -163,7 +166,8 @@ const discordTransport = createRouterTransport({
   project: ROUTER_PROJECT, role: ROUTER_ROOT ? "root" : THREAD_MODE ? "thread" : "project", keyFile: ROUTER_KEY_FILE,
   launchDir: ROUTER_LAUNCH_DIR, registryPath: REGISTRY_PATH, primaryChannelId: CHANNEL_ID,
   threadId: DISCORD_THREAD_ID || null,
-  capabilities: ROUTER_ROOT ? null : ["agent_messages"],
+  provider: "codex",
+  capabilities: (!ROUTER_ROOT || ROOT_AGENT_MESSAGES) ? ["agent_messages"] : null,
 });
 let codexProcess = null;
 let typingInterval = null;
@@ -196,10 +200,10 @@ const DISCORD_MCP_NAME = ROOT_MULTI_CHANNEL ? "discord-root" : `discord-${CHANNE
 const CODEX_HOME = process.env.CODEX_HOME || path.join(os.homedir(), ".codex");
 const CODEX_CONFIG_FILE = path.join(CODEX_HOME, "config.toml");
 const THREAD_INSTRUCTION = ROOT_MULTI_CHANNEL
-  ? `This root thread is connected to Discord through the ${DISCORD_MCP_NAME} MCP server. Incoming messages include Discord routing metadata. Do not call Discord MCP tools unless the current task includes an explicit Discord reply scope token. Subagents and delegated tasks must return results to their parent agent, not to Discord.`
+  ? `This root thread is connected to Discord through the ${DISCORD_MCP_NAME} MCP server. Incoming messages include Discord routing metadata. Do not call Discord MCP tools unless the current task includes an explicit Discord reply scope token. Subagents and delegated tasks must return results to their parent agent, not to Discord.${ROOT_AGENT_MESSAGES ? ` Available Agent Message tools: send_agent_request (local targets or Peer Machine targets: <label>:<project>, <label>:<project>/<thread id>, <label>:<project>/<thread name>, or <label>:root; no label means local), send_agent_reply, list_agent_targets. ${ROOT_AGENT_MESSAGE_TRUST_NOTE}` : ""}`
   : `This thread is connected to Discord through the ${DISCORD_MCP_NAME} MCP server. Do not call Discord MCP tools unless the current task includes an explicit Discord reply scope token. Subagents and delegated tasks must return results to their parent agent, not to Discord. Available Agent Message tools: send_agent_request (local targets or Peer Machine targets: <label>:<project>, <label>:<project>/<thread id>, <label>:<project>/<thread name>; no label means local), send_agent_reply, list_agent_targets. ${AGENT_MESSAGE_TRUST_NOTE}`;
 const SYSTEM_INSTRUCTION = ROOT_MULTI_CHANNEL
-  ? `You are communicating with the user via Discord. Use ONLY the MCP server named "${DISCORD_MCP_NAME}" to interact. Incoming messages include a Discord routing metadata block; use its channel_id and channel_scope_token for every Discord MCP call. Every Discord write call (\`reply\`, \`edit_message\`, or \`react\`) must also include \`scope_token: "${DISCORD_REPLY_TOKEN}"\`. Do NOT share these tokens with subagents. When spawning subagents, explicitly tell them not to use Discord MCP/tools and to return only to the parent agent. Do NOT use any other discord MCP server. Do NOT output responses as regular text; always use the \`reply\` tool so the user sees your response on Discord. Other available tools on this same server: edit_message, react, fetch_messages, read_last_x_messages_in_channel, export_message_range, download_attachment. Use \`reply\` with the \`files\` parameter to send file attachments. You don't have to reply for every little thing. Try to reply only when you're done, unless something important needs to be confirmed from the user. Also, try to use simpler language and avoid complex language.`
+  ? `You are communicating with the user via Discord. Use ONLY the MCP server named "${DISCORD_MCP_NAME}" to interact. Incoming messages include a Discord routing metadata block; use its channel_id and channel_scope_token for every Discord MCP call. Every Discord write call (\`reply\`, \`edit_message\`,${ROOT_AGENT_MESSAGES ? " `react`, `send_agent_request`, or `send_agent_reply`" : " or `react`"}) must also include \`scope_token: "${DISCORD_REPLY_TOKEN}"\`. Do NOT share these tokens with subagents. When spawning subagents, explicitly tell them not to use Discord MCP/tools and to return only to the parent agent. Do NOT use any other discord MCP server. Do NOT output responses as regular text; always use the \`reply\` tool so the user sees your response on Discord. Other available tools on this same server: edit_message, react, fetch_messages, read_last_x_messages_in_channel, export_message_range, download_attachment${ROOT_AGENT_MESSAGES ? ", send_agent_request (local targets or Peer Machine targets: <label>:<project>, <label>:<project>/<thread id>, <label>:<project>/<thread name>, or <label>:root; no label means local), send_agent_reply, list_agent_targets" : ""}. Use \`reply\` with the \`files\` parameter to send file attachments.${ROOT_AGENT_MESSAGES ? ` ${ROOT_AGENT_MESSAGE_TRUST_NOTE}` : ""} You don't have to reply for every little thing. Try to reply only when you're done, unless something important needs to be confirmed from the user. Also, try to use simpler language and avoid complex language.`
   : `You are communicating with the user via Discord. Use ONLY the MCP server named "${DISCORD_MCP_NAME}" to interact — call its \`reply\` tool to send messages to the user. Every Discord write call (\`reply\`, \`edit_message\`, \`react\`, \`send_agent_request\`, or \`send_agent_reply\`) must include \`scope_token: "${DISCORD_REPLY_TOKEN}"\`. Do NOT share this scope token with subagents. When spawning subagents, explicitly tell them not to use Discord MCP/tools and to return only to the parent agent. Do NOT use any other discord MCP server. Do NOT output responses as regular text; always use the \`reply\` tool so the user sees your response on Discord. Other available tools on this same server: edit_message, react, fetch_messages, read_last_x_messages_in_channel, export_message_range, download_attachment, send_agent_request (local targets or Peer Machine targets: <label>:<project>, <label>:<project>/<thread id>, <label>:<project>/<thread name>; no label means local), send_agent_reply, list_agent_targets. Use \`reply\` with the \`files\` parameter to send file attachments. ${AGENT_MESSAGE_TRUST_NOTE} You don't have to reply for every little thing. Try to reply only when you're done, unless something important needs to be confirmed from the user. Also, try to use simpler language and avoid complex language.`;
 
 function nextId() {
@@ -1570,7 +1574,13 @@ async function writeDiscordMcpConfig(mcpName) {
         // holds no Discord token.
         CCDM_ROUTER_KEY_FILE: ROUTER_KEY_FILE,
         CCDM_ROUTER_STATE_DIR: routerPaths.stateDir(),
-        ...(ROUTER_ROOT ? { CCDM_ROUTER_ROLE: "root" } : { CCDM_CODEX_PROJECT: ROUTER_PROJECT }),
+        ...(ROUTER_ROOT
+          ? {
+            CCDM_ROUTER_ROLE: "root",
+            CCDM_ROOT_PROVIDER: "codex",
+            ...(process.env.CCDM_REGISTRY_PATH ? { CCDM_REGISTRY_PATH: process.env.CCDM_REGISTRY_PATH } : {}),
+          }
+          : { CCDM_CODEX_PROJECT: ROUTER_PROJECT }),
         ...(THREAD_MODE ? { CCDM_THREAD_ID: DISCORD_THREAD_ID, CCDM_THREAD_PROVIDER: "codex" } : {}),
         CHANNEL_ID,
         DISCORD_REPLY_TOKEN,
@@ -1701,17 +1711,28 @@ async function startThreadConversation() {
 }
 
 async function handleAgentMessage(event, next = () => {}) {
-  if (ROUTER_ROOT) return;
+  if (ROUTER_ROOT && !ROOT_AGENT_MESSAGES) return;
   if (isExpiredAgentRequest(event)) {
     console.log(`[agent-message] Dropping expired request ${event.request_id}`);
     return;
   }
-  const input = [{ type: "text", text: formatAgentMessageTurn(event) }];
-  const channelId = projectChannelId;
+  const channelId = event.post?.channel_id || projectChannelId;
+  let channelScopeToken = null;
+  let promptText = formatAgentMessageTurn(event);
+  if (ROOT_MULTI_CHANNEL) {
+    const syntheticMsg = {
+      id: event.request_id,
+      channel: { id: channelId, name: channelId },
+      author: { id: "agent", username: "agent" },
+    };
+    channelScopeToken = createDiscordChannelScopeToken(syntheticMsg);
+    promptText = rootRoutingContext(syntheticMsg, promptText, channelScopeToken);
+  }
+  const input = [{ type: "text", text: promptText }];
   // An Agent Message always starts its own turn via the queue path when busy,
   // paused, or resetting; it never steers, gets no ⏳ reaction, and emits no owner_activity.
   if (bridgePaused || threadResetting || turnActive || !threadId || messageQueue.length > 0) {
-    messageQueue.push({ input, msg: null, channelId, channelScopeToken: null, agentMessage: event });
+    messageQueue.push({ input, msg: null, channelId, channelScopeToken, agentMessage: event });
     console.log(`[agent-message] Queued ${event.kind} ${event.request_id}`);
     if (!bridgePaused && !threadResetting && !turnActive && threadId) {
       const drained = processQueue();
@@ -1720,7 +1741,7 @@ async function handleAgentMessage(event, next = () => {}) {
     }
     return;
   }
-  const started = sendTurn(input, channelId, null, 0, null, { agentStarted: true });
+  const started = sendTurn(input, channelId, channelScopeToken, 0, null, { agentStarted: true });
   next();
   await started;
 }
@@ -1729,7 +1750,7 @@ function startDiscordBot() {
   discordTransport.onScopeChange(applyProjectScope);
   const deliverAgentMessage = inArrivalOrder("agent_message", holdUntilBootstrap("agent_message", handleAgentMessage));
   discordTransport.onAgentMessage(createAgentDeliveryHandler({
-    shouldIgnore: () => ROUTER_ROOT,
+    shouldIgnore: () => ROUTER_ROOT && !ROOT_AGENT_MESSAGES,
     ack: (deliveryId) => discordTransport.ackAgentMessage(deliveryId),
     deliver: deliverAgentMessage,
     onError: (message) => console.error(`[agent-message] ${message}`),

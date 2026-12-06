@@ -154,6 +154,7 @@ class RouterClient extends EventEmitter {
       this.write({ type: "hello", v: PROTOCOL_VERSION, role: this.role,
         ...(this.project ? { project: this.project } : {}), ...(this.key ? { key: this.key } : {}),
         ...(this.role === "thread" ? { thread_id: this.threadId, provider: this.provider } : {}),
+        ...(this.role === "root" && this.provider ? { provider: this.provider } : {}),
         ...(Array.isArray(this.capabilities) && this.capabilities.length ? { capabilities: this.capabilities } : {}),
         ...(this.listener ? {} : { listener: false }) });
     };
