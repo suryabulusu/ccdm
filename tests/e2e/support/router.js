@@ -123,9 +123,15 @@ export function killRouter(running) {
 }
 
 // Launchers find node through CCDM_ROUTER_NODE, since the fixture PATH has none.
+// Automatic Peer Channel directory publishing is opt-in per test so fault-injection
+// and exact-post assertions in existing peer tests never race a 5 s background timer.
 export function routerEnv(workspace, extraEnv = {}) {
-  return bridgeChildEnv(workspace, { CCDM_ROUTER_STATE_DIR: workspace.routerStateDir, CCDM_ROUTER_NODE: process.execPath,
-    ...extraEnv });
+  return bridgeChildEnv(workspace, {
+    CCDM_ROUTER_STATE_DIR: workspace.routerStateDir,
+    CCDM_ROUTER_NODE: process.execPath,
+    CCDM_ROUTER_PEER_DIRECTORY_DEBOUNCE_MS: "off",
+    ...extraEnv,
+  });
 }
 
 // A launcher writes the per-project key before starting a session.

@@ -22,6 +22,7 @@ const { RouterClient } = require("./router/client.js");
 const { discordRequest } = require("./router/discord-rest.js");
 const { acquireRouterLock } = require("./router/lock.js");
 const { annotateChannelMentions, classifyMessage, classifyReaction, observedMessage, supervisedMessage, threadRoute } = require("./router/inbound.js");
+const { formatPeerDirectoriesText } = require("./router/ops/status.js");
 const { preflight } = require("./router/preflight.js");
 const { probe } = require("./router/probe.js");
 const { registryPath, rootStateDir, rootToken, socketPath, stateDir } = require("./router/paths.js");
@@ -382,6 +383,9 @@ async function status(json = false) {
       for (const peer of peers) {
         const ignored = peer.ignored ? " ignored (own bot)" : "";
         console.log(`  ${peer.label} bot_user_id=${peer.bot_user_id}${ignored}`);
+      }
+      for (const line of formatPeerDirectoriesText(result.peer.directories)) {
+        console.log(line);
       }
       if (result.peer.channel_id && result.peer.channel_exists === false) {
         console.log(`warning: peer channel ${result.peer.channel_id} does not exist in Discord`);

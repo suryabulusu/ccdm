@@ -2,12 +2,16 @@ import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import test from "node:test";
 
+import { injectDiscordMessage } from "./support/bridge.js";
 import {
   MAC_BOT_ID,
   MAC_TOKEN,
   PEER_CHANNEL_ID,
   WIN_BOT_ID,
   WIN_TOKEN,
+  connectAgentClient,
+  connectAgentProject,
+  connectAgentThread,
   createMacAndWinWorkspaces,
   ensureWebhooks,
   reactionsByTokenOn,
@@ -15,9 +19,11 @@ import {
 import {
   OWNER_ID,
   runRouterCli,
+  seedThreads,
   startRouter,
   waitFor,
   writeProjectKey,
+  writeRootKey,
 } from "./support/router.js";
 import { readState, updateState } from "./support/state.js";
 import { cleanup } from "./support/teardown.js";
@@ -811,4 +817,316 @@ test("real Router E2E: startup catch-up restores older-than-120m peer directory 
   );
   // Sanity check WIN_TOKEN / OWNER_ID imports used cleanly.
   assert.ok(WIN_TOKEN && OWNER_ID);
+});
+
+test("two-Router E2E: live directory sync, router status, list_agent_targets, <#mention> annotation, and cross-machine <#win-root> round trip", async () => {
+  const winRootChannelId = "win-root-channel";
+  const winThreadId = "win-beta-thread-1";
+  const policyAllOn = { allow_all_local: true, allow_all_peers: true, allow_root: true };
+
+  const { workspaceA, workspaceB } = createMacAndWinWorkspaces({
+    macTargets: [],
+    winAccepts: [],
+    macExtra: {
+      root_channels: ["mac-root-channel"],
+      agent_message_policy: policyAllOn,
+    },
+    winExtra: {
+      root_channels: [winRootChannelId],
+      agent_message_policy: policyAllOn,
+    },
+    winProjects: {
+      "idle-win": {
+        channel_id: "idle-win-channel",
+        type: "claude",
+        transport: "router",
+      },
+    },
+  });
+
+  updateState(workspaceA.stateDir, (state) => {
+    state.fixtures.discord.channels = [
+      { id: "mac-root-channel", name: "root-mac", type: 0 },
+      { id: "alpha-channel", name: "alpha", type: 0 },
+      { id: winRootChannelId, name: "root-win", type: 0 },
+      { id: "beta-win-channel", name: "beta-win", type: 0 },
+      { id: "idle-win-channel", name: "idle-win", type: 0 },
+    ];
+  });
+  seedThreads(workspaceA, {
+    [winThreadId]: { type: 11, parentId: "beta-win-channel", name: "win-triage", archived: false },
+  });
+
+  writeProjectKey(workspaceA, "alpha", "alpha-key");
+  writeProjectKey(workspaceB, "beta-win", "beta-win-key");
+  writeRootKey(workspaceB, "win-root-key");
+  await ensureWebhooks(workspaceA, ["alpha"]);
+  await ensureWebhooks(workspaceB, ["beta-win", "idle-win"]);
+
+  const dirEnv = { CCDM_ROUTER_PEER_DIRECTORY_DEBOUNCE_MS: "50" };
+  await startRouter(workspaceA, { env: dirEnv });
+  await startRouter(workspaceB, { env: dirEnv });
+
+  const alpha = await connectAgentProject(workspaceA, "alpha", "alpha-key");
+  const winRoot = await connectAgentClient(workspaceB, {
+    role: "root",
+    key: "win-root-key",
+    provider: "claude",
+    capabilities: ["agent_messages"],
+  });
+  const betaWin = await connectAgentProject(workspaceB, "beta-win", "beta-win-key");
+  const betaWinThread = await connectAgentThread(workspaceB, {
+    project: "beta-win",
+    threadId: winThreadId,
+    provider: "codex",
+    key: "win-beta-thread-key",
+    writeKey: true,
+  });
+
+  // 1. Verify win publishes its Agent Directory and mac receives it into router status (--json & text).
+  const statusJson = await waitFor(async () => {
+    const res = await runRouterCli(workspaceA, ["status", "--json"]);
+    if (res.exitCode !== 0) return null;
+    const parsed = JSON.parse(res.stdout);
+    const dir = parsed.peer?.directories?.win;
+    return dir && dir.root_live === true && dir.live_project_count === 1 ? parsed : null;
+  }, () => `mac status peer.directories.win live`, 10000);
+
+  assert.equal(statusJson.peer.directories.win.root_enabled, true);
+  assert.equal(statusJson.peer.directories.win.root_live, true);
+  assert.equal(statusJson.peer.directories.win.project_count, 2);
+  assert.equal(statusJson.peer.directories.win.live_project_count, 1);
+
+  const statusText = await runRouterCli(workspaceA, ["status"]);
+  assert.equal(statusText.exitCode, 0, statusText.stderr);
+  assert.match(statusText.stdout, /  directory win: projects=1\/2 live root=live updated=/);
+
+  // Confirm ZERO reactions were placed on win's Agent Directory messages.
+  const discordAfterDir = readState(workspaceA.stateDir).fixtures.discord;
+  const winDirMsgs = (discordAfterDir.messages ?? []).filter(
+    (m) => m.channelId === PEER_CHANNEL_ID && m.authorId === WIN_BOT_ID && m.content.startsWith("-# ⇄ Agent Directory"),
+  );
+  assert.ok(winDirMsgs.length >= 1, "win should have published at least one Agent Directory message");
+  for (const dirMsg of winDirMsgs) {
+    assert.deepEqual(reactionsByTokenOn(discordAfterDir, PEER_CHANNEL_ID, dirMsg.id, MAC_TOKEN), []);
+  }
+
+  // 2. Verify list_agent_targets on mac returns win:root (channel_live: true) and win:beta-win with its live thread.
+  const targets = await waitFor(async () => {
+    const res = await alpha.request("agent_targets");
+    if (!res.ok) return null;
+    const list = res.result?.targets ?? [];
+    const winBeta = list.find((t) => t.project === "win:beta-win");
+    const winRootTarget = list.find((t) => t.project === "win:root");
+    return winRootTarget?.channel_live === true && winBeta?.threads?.some((th) => th.id === winThreadId) ? list : null;
+  }, () => `mac list_agent_targets with win:root and win:beta-win thread`, 10000);
+
+  const winRootEntry = targets.find((t) => t.project === "win:root");
+  assert.equal(winRootEntry.peer, true);
+  assert.equal(winRootEntry.machine, "win");
+  assert.equal(winRootEntry.is_root, true);
+  assert.equal(winRootEntry.channel_live, true);
+
+  const winBetaEntry = targets.find((t) => t.project === "win:beta-win");
+  assert.equal(winBetaEntry.peer, true);
+  assert.equal(winBetaEntry.machine, "win");
+  assert.equal(winBetaEntry.channel_live, true);
+  assert.deepEqual(winBetaEntry.threads, [{ id: winThreadId, name: "win-triage" }]);
+
+  // 3. Owner Discord message on mac mentioning <#win-root-channel> -> annotated as <#win-root-channel> (#root-win).
+  injectDiscordMessage(workspaceA, {
+    id: "mac-owner-mention-win-root",
+    channelId: "alpha-channel",
+    author: { id: OWNER_ID, username: "Owner" },
+    content: `Please check <#${winRootChannelId}> for status`,
+  });
+  const ownerMsg = await waitFor(
+    () => alpha.events.find((e) => e.event === "message" && e.message_id === "mac-owner-mention-win-root"),
+    () => `alpha owner message: ${JSON.stringify(alpha.events)}`,
+  );
+  assert.equal(ownerMsg.content, `Please check <#${winRootChannelId}> (#root-win) for status`);
+
+  // 4. Call agent_request on mac with target "<#win-root-channel>" -> routes to win:root, replies back to mac.
+  const sent = await alpha.request("agent_request", {
+    target: `<#${winRootChannelId}>`,
+    text: "Report Windows root status",
+    idempotency_key: "e2e-mention-win-root-1",
+  });
+  assert.equal(sent.ok, true, JSON.stringify(sent));
+  const requestId = sent.result.request_id;
+
+  const receivedOnWinRoot = await waitFor(
+    () => winRoot.events.find((e) => e.event === "agent_message" && e.kind === "request" && e.request_id === requestId),
+    () => `winRoot request: ${JSON.stringify(winRoot.events)}`,
+    10000,
+  );
+  assert.equal(receivedOnWinRoot.text, "Report Windows root status");
+  assert.equal(receivedOnWinRoot.from.project, "alpha");
+  assert.equal(receivedOnWinRoot.from.machine, "mac");
+
+  const ackWinRoot = await winRoot.request("agent_message_ack", { delivery_id: receivedOnWinRoot.delivery_id });
+  assert.equal(ackWinRoot.ok, true, JSON.stringify(ackWinRoot));
+
+  const replyRes = await winRoot.request("agent_reply", {
+    request_id: requestId,
+    text: "All Windows services healthy",
+    idempotency_key: "e2e-mention-win-root-reply-1",
+  });
+  assert.equal(replyRes.ok, true, JSON.stringify(replyRes));
+
+  const replyOnAlpha = await waitFor(
+    () => alpha.events.find((e) => e.event === "agent_message" && e.kind === "reply" && e.request_id === requestId),
+    () => `alpha reply: ${JSON.stringify(alpha.events)}`,
+    10000,
+  );
+  assert.equal(replyOnAlpha.text, "All Windows services healthy");
+  assert.equal(replyOnAlpha.from.project, "root");
+  assert.equal(replyOnAlpha.from.machine, "win");
+
+  // 5. Disconnect winRoot -> win publishes updated directory -> mac status reflects root_live=false.
+  await winRoot.close();
+  const statusAfterDisconnect = await waitFor(async () => {
+    const res = await runRouterCli(workspaceA, ["status", "--json"]);
+    if (res.exitCode !== 0) return null;
+    const parsed = JSON.parse(res.stdout);
+    return parsed.peer?.directories?.win?.root_live === false ? parsed : null;
+  }, () => `mac status reflects win root_live=false after disconnect`, 10000);
+  assert.equal(statusAfterDisconnect.peer.directories.win.root_live, false);
+
+  await betaWinThread.close();
+  await betaWin.close();
+  await alpha.close();
+});
+
+test("two-Router E2E grant isolation: restricted mac project sees neither win:root nor ungranted win projects and cannot probe via <#channel_id>", async () => {
+  const winRootChannelId = "777666555444333222";
+  const secretProjectChannelId = "888777666555444333";
+  const winThreadId = "666555444333222111";
+
+  const { workspaceA, workspaceB } = createMacAndWinWorkspaces({
+    macTargets: ["win:beta-win"],
+    winAccepts: ["mac:alpha"],
+    macProjects: {
+      restricted: {
+        channel_id: "restricted-channel",
+        type: "claude",
+        transport: "router",
+        agent_message_targets: [],
+      },
+    },
+    macExtra: {
+      agent_message_policy: { allow_all_local: false, allow_all_peers: false, allow_root: false },
+    },
+    winExtra: {
+      root_channels: [winRootChannelId],
+      agent_message_policy: { allow_all_local: false, allow_all_peers: true, allow_root: true },
+    },
+    winProjects: {
+      "secret-win": {
+        channel_id: secretProjectChannelId,
+        type: "claude",
+        transport: "router",
+      },
+    },
+  });
+
+  seedThreads(workspaceA, {
+    [winThreadId]: { type: 11, parentId: "beta-win-channel", name: "beta-thread", archived: false },
+  });
+
+  writeProjectKey(workspaceA, "alpha", "alpha-key");
+  writeProjectKey(workspaceA, "restricted", "restricted-key");
+  writeProjectKey(workspaceB, "beta-win", "beta-win-key");
+  writeProjectKey(workspaceB, "secret-win", "secret-win-key");
+  writeRootKey(workspaceB, "win-root-key");
+  await ensureWebhooks(workspaceA, ["alpha", "restricted"]);
+  await ensureWebhooks(workspaceB, ["beta-win", "secret-win"]);
+
+  const dirEnv = { CCDM_ROUTER_PEER_DIRECTORY_DEBOUNCE_MS: "50" };
+  await startRouter(workspaceA, { env: dirEnv });
+  await startRouter(workspaceB, { env: dirEnv });
+
+  const alpha = await connectAgentProject(workspaceA, "alpha", "alpha-key");
+  const restricted = await connectAgentProject(workspaceA, "restricted", "restricted-key");
+  const winRoot = await connectAgentClient(workspaceB, {
+    role: "root",
+    key: "win-root-key",
+    provider: "claude",
+    capabilities: ["agent_messages"],
+  });
+  const betaWin = await connectAgentProject(workspaceB, "beta-win", "beta-win-key");
+  const secretWin = await connectAgentProject(workspaceB, "secret-win", "secret-win-key");
+  const betaWinThread = await connectAgentThread(workspaceB, {
+    project: "beta-win",
+    threadId: winThreadId,
+    provider: "codex",
+    key: "win-beta-iso-thread-key",
+    writeKey: true,
+  });
+
+  // Wait until mac has synced win's full directory (root live + 2 live projects).
+  await waitFor(async () => {
+    const res = await runRouterCli(workspaceA, ["status", "--json"]);
+    if (res.exitCode !== 0) return null;
+    const dir = JSON.parse(res.stdout).peer?.directories?.win;
+    return dir && dir.root_live === true && dir.live_project_count === 2 ? dir : null;
+  }, () => `mac synced win directory for isolation test`, 10000);
+
+  // Restricted project has no grants: list_agent_targets is empty and <#channel_id> probes return not_granted without leaking names.
+  const restrictedTargets = await restricted.request("agent_targets");
+  assert.equal(restrictedTargets.ok, true, JSON.stringify(restrictedTargets));
+  assert.deepEqual(restrictedTargets.result.targets, []);
+
+  for (const [label, targetRef] of [
+    ["win root", `<#${winRootChannelId}>`],
+    ["win secret project", `<#${secretProjectChannelId}>`],
+    ["win beta thread", `<#${winThreadId}>`],
+  ]) {
+    const res = await restricted.request("agent_request", {
+      target: targetRef,
+      text: `probe ${label}`,
+      idempotency_key: `iso-restricted-${label}`,
+    });
+    assert.equal(res.ok, false, `${label} must be refused`);
+    assert.equal(res.error.code, "not_granted", JSON.stringify(res));
+    assert.equal(res.error.message.includes("secret-win"), false, res.error.message);
+    assert.equal(res.error.message.includes("beta-win"), false, res.error.message);
+    assert.equal(res.error.message.includes("win:root"), false, res.error.message);
+  }
+
+  // Alpha has an explicit grant to win:beta-win only: sees enriched win:beta-win (with live thread),
+  // never sees win:root or win:secret-win, and gets not_granted probing win:secret-win without name leak.
+  const alphaTargets = await alpha.request("agent_targets");
+  assert.equal(alphaTargets.ok, true, JSON.stringify(alphaTargets));
+  assert.deepEqual(
+    alphaTargets.result.targets.map((t) => t.project),
+    ["win:beta-win"],
+  );
+  assert.equal(alphaTargets.result.targets[0].channel_live, true);
+  assert.deepEqual(alphaTargets.result.targets[0].threads, [{ id: winThreadId, name: "beta-thread" }]);
+
+  const probeSecret = await alpha.request("agent_request", {
+    target: `<#${secretProjectChannelId}>`,
+    text: "probe secret from alpha",
+    idempotency_key: "iso-alpha-secret",
+  });
+  assert.equal(probeSecret.ok, false);
+  assert.equal(probeSecret.error.code, "not_granted");
+  assert.equal(probeSecret.error.message.includes("secret-win"), false, probeSecret.error.message);
+
+  const probeRoot = await alpha.request("agent_request", {
+    target: `<#${winRootChannelId}>`,
+    text: "probe root from alpha",
+    idempotency_key: "iso-alpha-root",
+  });
+  assert.equal(probeRoot.ok, false);
+  assert.equal(probeRoot.error.code, "not_granted");
+  assert.equal(probeRoot.error.message.includes("win:root"), false, probeRoot.error.message);
+
+  await betaWinThread.close();
+  await secretWin.close();
+  await betaWin.close();
+  await winRoot.close();
+  await restricted.close();
+  await alpha.close();
 });

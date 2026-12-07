@@ -140,6 +140,7 @@ function createPeerChannel({
   let directoryPublishQueue = Promise.resolve();
   let lastPublishedHash = null;
   let lastPublishedChannelId = null;
+  let directoryPublishSeq = 0;
   // Estimated offset `T_discord - T_local` in ms, learned from Discord's own responses.
   let clockOffsetMs = null;
   let clockOffsetHighMs = null;
@@ -314,13 +315,15 @@ function createPeerChannel({
   }
 
   function resolveDirectoryDebounceMs() {
-    if (typeof directoryDebounceMs === "number" && Number.isFinite(directoryDebounceMs) && directoryDebounceMs >= 0) {
-      return directoryDebounceMs;
+    if (typeof directoryDebounceMs === "number" && Number.isFinite(directoryDebounceMs)) {
+      return directoryDebounceMs >= 0 ? directoryDebounceMs : null;
     }
     const raw = process.env.CCDM_ROUTER_PEER_DIRECTORY_DEBOUNCE_MS;
     if (raw !== undefined && raw !== "") {
-      const parsed = Number(raw);
-      if (Number.isFinite(parsed) && parsed >= 0) return parsed;
+      const normalized = String(raw).trim().toLowerCase();
+      if (normalized === "off" || normalized === "false" || normalized === "disabled") return null;
+      const parsed = Number(normalized);
+      if (Number.isFinite(parsed)) return parsed >= 0 ? parsed : null;
     }
     return DEFAULT_DIRECTORY_DEBOUNCE_MS;
   }
@@ -473,10 +476,12 @@ function createPeerChannel({
       return false;
     }
 
+    directoryPublishSeq += 1;
+    const publishNonceKey = `${directoryId}:${directoryPublishSeq}`;
     try {
       for (let index = 0; index < formatted.messages.length; index += 1) {
         if (closed) return false;
-        const nonce = peerPostNonce(directoryId, "directory", index + 1);
+        const nonce = peerPostNonce(publishNonceKey, "directory", index + 1);
         await withDeadline(null, () => discordRequest("POST", `/channels/${table.peerChannelId}/messages`, {
           token: context.token,
           body: {
@@ -500,12 +505,13 @@ function createPeerChannel({
 
   function scheduleDirectoryPublish(reason = "change") {
     if (closed || typeof buildLocalDirectory !== "function") return;
+    const delayMs = resolveDirectoryDebounceMs();
+    if (delayMs === null) return;
     if (directoryDebounceTimer !== null) {
       clearTimeout(directoryDebounceTimer);
       pendingTimers.delete(directoryDebounceTimer);
       directoryDebounceTimer = null;
     }
-    const delayMs = resolveDirectoryDebounceMs();
     const timer = setTimeout(() => {
       pendingTimers.delete(timer);
       if (directoryDebounceTimer === timer) directoryDebounceTimer = null;
