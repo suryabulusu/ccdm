@@ -170,7 +170,7 @@ Then message root in your root channel to [register a project](#registering-a-ne
    ```bash
    ./restart-root-gemini-agent.sh [channel_id]
    ```
-   Root Gemini runs `scripts/gemini-bridge.js` in root mode as a Router client (`scripts/ccdm restart-root --provider gemini [--account <alias>] [channel_id]`). All three root providers accept `--account <alias>` (or `root_claude_account`, `root_codex_account`, `root_gemini_account` in `registry.json`, with `ROOT_CLAUDE_HOME`, `ROOT_CODEX_HOME`, `ROOT_GEMINI_HOME` as emergency direct-path overrides; optional `root_gemini_model` / `root_gemini_effort` configure root Gemini).
+   Root Gemini runs `scripts/gemini-bridge.js` in root mode as a Router client (`scripts/ccdm restart-root --provider gemini [--account <alias>] [channel_id]`). Optional top-level `root_provider` (`"claude"`, `"codex"`, or `"gemini"`) sets the default provider for bare `scripts/ccdm restart-root` (falling back to `"claude"` when unset; `--provider` always overrides it). All three root providers accept `--account <alias>` (or `root_claude_account`, `root_codex_account`, `root_gemini_account` in `registry.json`, with `ROOT_CLAUDE_HOME`, `ROOT_CODEX_HOME`, `ROOT_GEMINI_HOME` as emergency direct-path overrides; optional `root_gemini_model` / `root_gemini_effort` configure root Gemini).
 
    An older install that kept root's channels in root's `access.json` can move them into the registry once with `node scripts/router.js migrate-root-config`.
 

@@ -331,3 +331,22 @@ test("restart-root --provider gemini respects registry auto-compact settings, ke
   assert.match(`${ambiguous.stdout}\n${ambiguous.stderr}`, /ROOT_GEMINI_CHANNEL_ID/);
   assert.equal(readState(workspace.stateDir).fixtures.tmux.sessions.root_agent.pid, beforePid);
 });
+
+test("restart-root uses registry root_provider=gemini when --provider is omitted", async () => {
+  const workspace = geminiRootWorkspace({
+    root_provider: "gemini",
+  });
+  agyPlan(workspace, {
+    sessionIds: [SESSION_ID],
+    turns: [],
+  });
+  await routerWithWebhooks(workspace, ["demo"]);
+
+  const started = await runScript(workspace, "scripts/ccdm", {
+    args: ["restart-root"],
+    env: routerEnv(workspace, { ...await backendEnv(workspace), CCDM_AGY_BIN: fakeAgyBin(workspace) }),
+    timeoutMs: 30000,
+  });
+  assert.equal(started.exitCode, 0, started.stderr || started.stdout);
+  assert.match(started.stdout, /Restarted root Gemini agent/);
+});
