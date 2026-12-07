@@ -148,6 +148,19 @@ test("on Windows a lock naming a live PID with another start time is reclaimed",
   assert.match(startedAt, /^\d+$/);
 });
 
+test("on POSIX a lock naming a live PID that is not a Router is reclaimed, as after a reboot", posixRouterSignals, async () => {
+  const workspace = createRouterWorkspace();
+  fs.mkdirSync(workspace.routerStateDir, { recursive: true, mode: 0o700 });
+  // The test runner is alive but is not a Router: the PID was reused.
+  fs.writeFileSync(stateFile(workspace, "router.lock"), `${process.pid}\n`);
+
+  await startRouter(workspace);
+
+  assert.notEqual(Number(readTrimmed(stateFile(workspace, "router.lock"))), process.pid);
+  const status = await runRouterCli(workspace, ["status"]);
+  assert.equal(status.exitCode, 0, status.stderr || status.stdout);
+});
+
 test("a live Unix socket blocks serve when no lock exists", posixSocketListener, async () => {
   const workspace = createRouterWorkspace();
   const holder = net.createServer();
