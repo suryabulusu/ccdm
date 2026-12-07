@@ -15,10 +15,11 @@ import {
   routerRegistry,
   routerWithWebhooks,
   runRouterCli,
+  seedThreads,
   startRefusingRouter,
   waitFor,
 } from "./support/router.js";
-import { readState } from "./support/state.js";
+import { readState, updateState } from "./support/state.js";
 import { cleanup } from "./support/teardown.js";
 
 // Root Codex stays on Linux and macOS until the owner's decision on a Windows Codex root (D2):
@@ -96,22 +97,49 @@ test("restart-root-codex-agent starts the bridge in root mode as the Router's ro
 
 test("owner messages in a root channel and owner bot mentions in a project channel reach root Codex, not the project", async () => {
   const { workspace, codex, demo } = await rootCodex();
+  updateState(workspace.stateDir, (state) => {
+    state.fixtures.discord.channels = [
+      { id: "root-channel", name: "ccdm-root" },
+      { id: "demo-channel", name: "af-general" },
+    ];
+  });
+  seedThreads(workspace, {
+    "aws-thread": { type: 11, parentId: "demo-channel", name: "AWS stuff" },
+  });
 
   discordMessage(workspace, { id: "in-root", channelId: "root-channel", content: "status of every project?" });
   await waitFor(() => routedTurns(codex).length === 1, () => "the root-channel turn", 10000);
   discordMessage(workspace, { id: "mention", channelId: "demo-channel", content: `<@${BOT_ID}> restart demo` });
+  await waitFor(() => routedTurns(codex).length === 2, () => "the mention turn", 10000);
+  discordMessage(workspace, { id: "thread-mention", channelId: "aws-thread", content: `<@${BOT_ID}> restart this` });
   discordMessage(workspace, { id: "fence", channelId: "demo-channel", content: "fence" });
 
   await waitFor(() => demo.events.some((event) => event.message_id === "fence"), () => "the fence message at demo", 10000);
-  await waitFor(() => routedTurns(codex).length === 2, () => "the mention turn", 10000);
-  const [rootTurn, mentionTurn] = routedTurns(codex).map((turn) => turn.params.input[0].text);
+  await waitFor(() => routedTurns(codex).length === 3, () => "the thread mention turn", 10000);
+  const [rootTurn, mentionTurn, threadTurn] = routedTurns(codex).map((turn) => turn.params.input[0].text);
   assert.match(rootTurn, /^channel_id: root-channel$/m);
+  assert.match(rootTurn, /^channel_name: ccdm-root$/m);
+  assert.match(rootTurn, /^conversation_kind: root_channel$/m);
+  assert.match(rootTurn, /^project: root$/m);
+  assert.doesNotMatch(rootTurn, /^thread_id:/m);
   assert.match(rootTurn, /^message_id: in-root$/m);
   assert.match(rootTurn, /^author_id: owner-id$/m);
   assert.match(rootTurn, /Message:\nstatus of every project\?$/);
   assert.match(mentionTurn, /^channel_id: demo-channel$/m);
+  assert.match(mentionTurn, /^channel_name: af-general$/m);
+  assert.match(mentionTurn, /^conversation_kind: project_channel$/m);
+  assert.match(mentionTurn, /^project: demo$/m);
+  assert.doesNotMatch(mentionTurn, /^thread_id:/m);
   assert.match(mentionTurn, /^message_id: mention$/m);
   assert.match(mentionTurn, /Message:\n<@fixture-bot-user-id> restart demo$/);
+  assert.match(threadTurn, /^channel_id: aws-thread$/m);
+  assert.match(threadTurn, /^channel_name: AWS stuff$/m);
+  assert.match(threadTurn, /^conversation_kind: project_thread$/m);
+  assert.match(threadTurn, /^project: demo$/m);
+  assert.match(threadTurn, /^thread_id: aws-thread$/m);
+  assert.match(threadTurn, /^parent_channel_id: demo-channel$/m);
+  assert.match(threadTurn, /^message_id: thread-mention$/m);
+  assert.match(threadTurn, /Message:\n<@fixture-bot-user-id> restart this$/);
   assert.deepEqual(demo.events.map((event) => event.message_id), ["fence"]);
 });
 

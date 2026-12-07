@@ -18,7 +18,7 @@ import {
   waitFor,
   writeRootKey,
 } from "./support/router.js";
-import { readState, writeState } from "./support/state.js";
+import { readState, updateState, writeState } from "./support/state.js";
 import { cleanup } from "./support/teardown.js";
 
 test.afterEach(async () => {
@@ -311,4 +311,65 @@ test("a guest addressing the bot in a project thread reaches neither root nor th
 
   assert.deepEqual(root.events, []);
   assert.deepEqual(threadIds(thread.events), []);
+});
+
+test("root message events carry channel_name, project, is_root_channel, and thread routing fields across root channels, project channels, and project threads", async () => {
+  const sessions = await rootAndDemo();
+  const { workspace, root, demo } = sessions;
+  updateState(workspace.stateDir, (state) => {
+    state.fixtures.discord.channels = [
+      { id: "root-channel", name: "ccdm-root" },
+      { id: "demo-channel", name: "af-general" },
+      { id: "beta-channel", name: "   " },
+    ];
+  });
+  seedThreads(workspace, {
+    "aws-thread": { type: 11, parentId: "demo-channel", name: "AWS stuff" },
+  });
+  const thread = await connectThread(workspace, { threadId: "aws-thread" });
+
+  injectDiscordMessage(workspace, { id: "in-root", channelId: "root-channel", content: "list projects",
+    author: { id: OWNER_ID, username: "Owner" } });
+  injectDiscordMessage(workspace, { id: "in-project", channelId: "demo-channel", content: `<@${BOT_ID}> restart this`,
+    author: { id: OWNER_ID, username: "Owner" } });
+  injectDiscordMessage(workspace, { id: "in-thread", channelId: "aws-thread", content: `<@${BOT_ID}> restart this`,
+    author: { id: OWNER_ID, username: "Owner" } });
+  injectDiscordMessage(workspace, { id: "in-unnamed", channelId: "beta-channel", content: `<@${BOT_ID}> status?`,
+    author: { id: OWNER_ID, username: "Owner" } });
+  injectDiscordMessage(workspace, { id: "thread-normal", channelId: "aws-thread", content: "continue working",
+    author: { id: OWNER_ID, username: "Owner" } });
+
+  await waitFor(() => root.events.length === 4, () => `four root events; got ${JSON.stringify(root.events)}`);
+  await waitFor(() => thread.events.some(event => event.message_id === "thread-normal"), () => "thread normal message");
+  await settle(workspace, demo);
+
+  const pick = ({ message_id, channel_id, channel_name, project, is_root_channel, thread_id, parent_channel_id }) =>
+    ({ message_id, channel_id, channel_name, project, is_root_channel, thread_id, parent_channel_id });
+  assert.deepEqual(root.events.map(pick), [
+    {
+      message_id: "in-root", channel_id: "root-channel", channel_name: "ccdm-root",
+      project: "root", is_root_channel: true, thread_id: undefined, parent_channel_id: undefined,
+    },
+    {
+      message_id: "in-project", channel_id: "demo-channel", channel_name: "af-general",
+      project: "demo", is_root_channel: false, thread_id: undefined, parent_channel_id: undefined,
+    },
+    {
+      message_id: "in-thread", channel_id: "aws-thread", channel_name: "AWS stuff",
+      project: "demo", is_root_channel: false, thread_id: "aws-thread", parent_channel_id: "demo-channel",
+    },
+    {
+      message_id: "in-unnamed", channel_id: "beta-channel", channel_name: undefined,
+      project: "beta", is_root_channel: false, thread_id: undefined, parent_channel_id: undefined,
+    },
+  ]);
+  // Non-root events keep their existing lean shape without root routing metadata.
+  const unnamedEvent = root.events.find(event => event.message_id === "in-unnamed");
+  assert.equal("channel_name" in unnamedEvent, false);
+  const threadEvent = thread.events.find(event => event.message_id === "thread-normal");
+  assert.equal("channel_name" in threadEvent, false);
+  assert.equal("is_root_channel" in threadEvent, false);
+  const demoEvent = demo.events.find(event => event.message_id === "fence");
+  assert.equal("channel_name" in demoEvent, false);
+  assert.equal("is_root_channel" in demoEvent, false);
 });
