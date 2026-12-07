@@ -69,6 +69,8 @@ const ARCHIVED_THREAD_CODE = 50083;
 const MAX_DISCORD_THREAD_NAME_LENGTH = 100;
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f-\u009f]/;
 const DISCORD_LINK = /^https?:\/\/(?:(?:ptb|canary)\.)?discord(?:app)?\.com\/channels\/[^/\s]+\/([^/\s]+)(?:\/[^/\s]+)?\/?$/;
+const CHANNEL_MENTION_RE = /^<#([A-Za-z0-9_-]+)>$/;
+const SNOWFLAKE_ID_RE = /^\d{15,25}$/;
 
 const isNonEmptyString = value => typeof value === "string" && value.trim().length > 0;
 const isValidPeerThreadSpec = value => isNonEmptyString(value)
@@ -687,11 +689,59 @@ function createAgentMessages({
     return conversationOf(resolved, channelName(channel));
   }
 
+  function extractChannelReference(rawTarget, table) {
+    const mentionMatch = CHANNEL_MENTION_RE.exec(rawTarget);
+    if (mentionMatch) return { channelId: mentionMatch[1], kind: "mention" };
+    const linkMatch = DISCORD_LINK.exec(rawTarget);
+    if (linkMatch) return { channelId: linkMatch[1], kind: "link" };
+    if (SNOWFLAKE_ID_RE.test(rawTarget) && !table?.projects?.has(rawTarget)) {
+      return { channelId: rawTarget, kind: "snowflake" };
+    }
+    return null;
+  }
+
+  function resolvePeerTarget(ctx, senderRoute, { pairSpec, threadSpec, rawTarget, deny }) {
+    const unknown = () => ({
+      ok: false,
+      code: "unknown_target",
+      message: `unknown target: ${rawTarget}`,
+      to: null,
+    });
+    if (!senderRoute || senderRoute.remote) return deny();
+    const allowRootPeers = Boolean(ctx.table.agentMessagePolicy?.allow_root && ctx.table.agentMessagePolicy?.allow_all_peers);
+    const pair = parsePeerPair(pairSpec, { allowRoot: allowRootPeers });
+    if (!pair) return deny();
+    const ownBotId = ctx.bot?.id ?? ctx.discord?.client?.user?.id ?? null;
+    if (!ctx.table.machineLabel || !ctx.table.peerChannelId) return deny();
+    if (pair.label === ctx.table.machineLabel) return deny();
+    const peer = ctx.table.peers?.get(pair.label);
+    if (!peer || (ownBotId && peer.bot_user_id === ownBotId)) return deny();
+    const canonical = `${pair.label}:${pair.project}`;
+    const explicitGrant = senderRoute.agent_message_targets.has(canonical);
+    const policyGrant = !explicitGrant && Boolean(ctx.table.agentMessagePolicy?.allow_all_peers);
+    if (!explicitGrant && !policyGrant) return deny();
+    if (threadSpec !== null && (pair.project === "root" || !isValidPeerThreadSpec(threadSpec))) return unknown();
+    const to = {
+      project: pair.project,
+      provider: null,
+      conversation_id: null,
+      machine: pair.label,
+      ...(threadSpec ? { thread: threadSpec } : {}),
+    };
+    return { ok: true, peer: true, to, targetThread: threadSpec, targetListener: null, archived: false, viaPolicy: policyGrant };
+  }
+
   async function resolveTarget(ctx, senderRoute, rawTarget) {
     const deny = () => ({
       ok: false,
       code: "not_granted",
       message: `${senderRoute?.project ?? ctx.session.route.project} is not granted to send Agent Requests to ${rawTarget}`,
+      to: null,
+    });
+    const denyChannelRef = () => ({
+      ok: false,
+      code: "not_granted",
+      message: `${senderRoute?.project ?? ctx.session.route.project} is not granted to send Agent Requests to ${rawTarget}. Use list_agent_targets to see valid targets (<project>, root, <label>:<project>, <label>:root).`,
       to: null,
     });
     const unknown = () => ({
@@ -701,27 +751,56 @@ function createAgentMessages({
       to: null,
     });
 
-    const linkMatch = DISCORD_LINK.exec(rawTarget);
-    if (linkMatch) {
-      const linkedId = linkMatch[1];
-      let projectRoute = ctx.table.channels.get(linkedId) ?? null;
-      let channel = null;
-      if (!projectRoute) {
-        channel = await fetchChannel(linkedId);
-        projectRoute = channel?.parentId ? (ctx.table.channels.get(String(channel.parentId)) ?? null) : null;
+    const channelRef = extractChannelReference(rawTarget, ctx.table);
+    if (channelRef) {
+      const { channelId } = channelRef;
+      if (ctx.table.rootChannels.has(channelId)) {
+        const rootListener = findListener({ project: "root" });
+        const targetRoute = rootAgentRoute(ctx.table, rootListener?.route?.type ?? "claude");
+        const grant = checkLocalGrant(ctx.table, senderRoute, targetRoute);
+        if (!grant.granted) return denyChannelRef();
+        const to = conversationOf(targetRoute);
+        return { ok: true, to, targetListener: findListener(to), archived: false, viaPolicy: grant.viaPolicy };
       }
-      const grant = checkLocalGrant(ctx.table, senderRoute, projectRoute);
-      if (!grant.granted) return deny();
-      if (!isProjectPublicThread(channel, projectRoute)) return unknown();
-      const listener = findListener({ project: projectRoute.project, conversation_id: linkedId, thread_id: linkedId });
-      const to = {
-        project: projectRoute.project,
-        provider: listener?.route.type ?? projectRoute.type,
-        conversation_id: linkedId,
-        thread_id: linkedId,
-        thread_name: channelName(channel),
-      };
-      return { ok: true, to, targetListener: listener, archived: Boolean(channel.archived), viaPolicy: grant.viaPolicy };
+
+      const localProjectRoute = ctx.table.channels.get(channelId) ?? null;
+      if (localProjectRoute && !localProjectRoute.remote) {
+        const grant = checkLocalGrant(ctx.table, senderRoute, localProjectRoute);
+        if (!grant.granted) return denyChannelRef();
+        const to = conversationOf(localProjectRoute);
+        return { ok: true, to, targetListener: findListener(to), archived: false, viaPolicy: grant.viaPolicy };
+      }
+
+      const peerMatch = activePeerChannel?.lookupPeerChannel?.(channelId) ?? null;
+      if (peerMatch && typeof peerMatch.machine === "string" && typeof peerMatch.project === "string") {
+        const targetProject = peerMatch.is_root ? "root" : peerMatch.project;
+        const targetThread = typeof peerMatch.thread === "string" ? peerMatch.thread : null;
+        return resolvePeerTarget(ctx, senderRoute, {
+          pairSpec: `${peerMatch.machine}:${targetProject}`,
+          threadSpec: targetThread,
+          rawTarget,
+          deny: denyChannelRef,
+        });
+      }
+
+      const channel = await fetchChannel(channelId);
+      const parentRoute = channel?.parentId ? (ctx.table.channels.get(String(channel.parentId)) ?? null) : null;
+      if (parentRoute && !parentRoute.remote) {
+        const grant = checkLocalGrant(ctx.table, senderRoute, parentRoute);
+        if (!grant.granted) return denyChannelRef();
+        if (!isProjectPublicThread(channel, parentRoute)) return unknown();
+        const listener = findListener({ project: parentRoute.project, conversation_id: channelId, thread_id: channelId });
+        const to = {
+          project: parentRoute.project,
+          provider: listener?.route.type ?? parentRoute.type,
+          conversation_id: channelId,
+          thread_id: channelId,
+          thread_name: channelName(channel),
+        };
+        return { ok: true, to, targetListener: listener, archived: Boolean(channel.archived), viaPolicy: grant.viaPolicy };
+      }
+
+      return denyChannelRef();
     }
 
     const slash = rawTarget.indexOf("/");
@@ -729,28 +808,12 @@ function createAgentMessages({
     const targetThreadSpec = slash >= 0 ? rawTarget.slice(slash + 1) : null;
 
     if (targetHead.includes(":")) {
-      if (!senderRoute || senderRoute.remote) return deny();
-      const allowRootPeers = Boolean(ctx.table.agentMessagePolicy?.allow_root && ctx.table.agentMessagePolicy?.allow_all_peers);
-      const pair = parsePeerPair(targetHead, { allowRoot: allowRootPeers });
-      if (!pair) return deny();
-      const ownBotId = ctx.bot?.id ?? ctx.discord?.client?.user?.id ?? null;
-      if (!ctx.table.machineLabel || !ctx.table.peerChannelId) return deny();
-      if (pair.label === ctx.table.machineLabel) return deny();
-      const peer = ctx.table.peers?.get(pair.label);
-      if (!peer || (ownBotId && peer.bot_user_id === ownBotId)) return deny();
-      const canonical = `${pair.label}:${pair.project}`;
-      const explicitGrant = senderRoute.agent_message_targets.has(canonical);
-      const policyGrant = !explicitGrant && Boolean(ctx.table.agentMessagePolicy?.allow_all_peers);
-      if (!explicitGrant && !policyGrant) return deny();
-      if (slash >= 0 && (pair.project === "root" || !isValidPeerThreadSpec(targetThreadSpec))) return unknown();
-      const to = {
-        project: pair.project,
-        provider: null,
-        conversation_id: null,
-        machine: pair.label,
-        ...(targetThreadSpec ? { thread: targetThreadSpec } : {}),
-      };
-      return { ok: true, peer: true, to, targetThread: targetThreadSpec, targetListener: null, archived: false, viaPolicy: policyGrant };
+      return resolvePeerTarget(ctx, senderRoute, {
+        pairSpec: targetHead,
+        threadSpec: slash >= 0 ? targetThreadSpec : null,
+        rawTarget,
+        deny,
+      });
     }
 
     if (slash >= 0) {
@@ -2397,6 +2460,41 @@ function createAgentMessages({
     }
   }
 
+  async function buildLocalDirectorySnapshot() {
+    const table = getTable?.() ?? null;
+    const rootEnabled = Boolean(table?.agentMessagePolicy?.allow_root);
+    const rootListener = findListener({ project: "root" });
+    const projects = [];
+    const allProjects = [...(table?.projects?.values() ?? [])]
+      .filter(route => route && !route.remote && route.project !== "root")
+      .sort((a, b) => a.project.localeCompare(b.project));
+    for (const route of allProjects) {
+      const channelListener = findListener({ project: route.project, conversation_id: route.channel_id });
+      const threads = [];
+      for (const connection of listThreadListeners(route.project)) {
+        if (!isCapableListener(connection)) continue;
+        const threadId = connection.route.thread_id;
+        const channel = await fetchChannel(threadId);
+        threads.push({ id: threadId, name: channelName(channel) });
+      }
+      threads.sort((a, b) => String(a.id).localeCompare(String(b.id)));
+      projects.push({
+        project: route.project,
+        channel_id: String(route.channel_id),
+        channel_live: isCapableListener(channelListener),
+        threads,
+      });
+    }
+    return {
+      root: {
+        enabled: rootEnabled,
+        live: isCapableListener(rootListener),
+        channel_ids: [...(table?.rootChannels ?? [])].map(String).sort(),
+      },
+      projects,
+    };
+  }
+
   async function targets(ctx) {
     assertRootAllowed(ctx);
     const senderRoute = projectOrRootRoute(ctx.table, ctx.session.route.project, ctx.session.route.type);
@@ -2433,7 +2531,7 @@ function createAgentMessages({
     for (const targetName of senderRoute.agent_message_targets) {
       if (targetName === "root") continue;
       if (targetName.includes(":")) {
-        const pair = parsePeerPair(targetName);
+        const pair = parsePeerPair(targetName, { allowRoot: allowRoot && allowAllPeers });
         if (!pair) continue;
         if (pair.label === ctx.table.machineLabel) continue;
         const peer = ctx.table.peers?.get(pair.label);
@@ -2442,11 +2540,30 @@ function createAgentMessages({
         const key = `${pair.label}:${pair.project}`;
         if (seenPeer.has(key)) continue;
         seenPeer.add(key);
-        list.push({
+        const entry = {
           project: key,
           peer: true,
           machine: pair.label,
-        });
+          ...(pair.project === "root" ? { is_root: true } : {}),
+        };
+        const dir = activePeerChannel?.getPeerDirectory?.(pair.label) ?? null;
+        if (dir) {
+          if (pair.project === "root") {
+            if (dir.root?.enabled) {
+              entry.channel_live = Boolean(dir.root.live);
+              entry.threads = [];
+            }
+          } else if (Array.isArray(dir.projects)) {
+            const match = dir.projects.find(p => p && p.project === pair.project);
+            if (match) {
+              entry.channel_live = Boolean(match.channel_live);
+              entry.threads = Array.isArray(match.threads)
+                ? match.threads.map(t => ({ id: t.id, name: t.name ?? null }))
+                : [];
+            }
+          }
+        }
+        list.push(entry);
         continue;
       }
       await addLocalTarget(ctx.table.projects.get(targetName));
@@ -2468,6 +2585,52 @@ function createAgentMessages({
       for (const peer of peerLabels) {
         if (peer.label === ctx.table.machineLabel) continue;
         if (ownBotId && peer.bot_user_id === ownBotId) continue;
+        const dir = activePeerChannel?.getPeerDirectory?.(peer.label) ?? null;
+        if (dir) {
+          const dirProjects = Array.isArray(dir.projects)
+            ? [...dir.projects].sort((a, b) => String(a.project).localeCompare(String(b.project)))
+            : [];
+          for (const p of dirProjects) {
+            if (!p || typeof p.project !== "string" || !p.project || p.project === "root") continue;
+            const key = `${peer.label}:${p.project}`;
+            if (seenPeer.has(key)) continue;
+            seenPeer.add(key);
+            list.push({
+              project: key,
+              peer: true,
+              machine: peer.label,
+              channel_live: Boolean(p.channel_live),
+              threads: Array.isArray(p.threads)
+                ? p.threads.map(t => ({ id: t.id, name: t.name ?? null }))
+                : [],
+            });
+          }
+          if (allowRoot && dir.root?.enabled) {
+            const rootKey = `${peer.label}:root`;
+            if (!seenPeer.has(rootKey)) {
+              seenPeer.add(rootKey);
+              list.push({
+                project: rootKey,
+                peer: true,
+                machine: peer.label,
+                is_root: true,
+                channel_live: Boolean(dir.root.live),
+                threads: [],
+              });
+            }
+          }
+        } else if (allowRoot) {
+          const rootKey = `${peer.label}:root`;
+          if (!seenPeer.has(rootKey)) {
+            seenPeer.add(rootKey);
+            list.push({
+              project: rootKey,
+              peer: true,
+              machine: peer.label,
+              is_root: true,
+            });
+          }
+        }
         const wildcardKey = `${peer.label}:*`;
         if (seenPeer.has(wildcardKey)) continue;
         seenPeer.add(wildcardKey);
@@ -3899,6 +4062,7 @@ function createAgentMessages({
     targets,
     ack,
     status,
+    buildLocalDirectorySnapshot,
     handleInteraction,
     noteConversationHumanInput,
     onListenerHello,

@@ -41,7 +41,7 @@ const AGENT_MESSAGE_TOOLS = Object.freeze({
       target: Object.freeze({
         type: "string",
         description:
-          "Target conversation: local (<project>, <project>/<thread id>, a Discord thread link, or a unique live <project>/<thread name>) or on a Peer Machine (<label>:<project>, <label>:<project>/<thread id>, or <label>:<project>/<thread name>). No label means local.",
+          "Target conversation: local (<project>, root, <project>/<thread id>, a unique live <project>/<thread name>), on a Peer Machine (<label>:<project>, <label>:root, <label>:<project>/<thread id>, or <label>:<project>/<thread name>), or a Discord channel mention (<#channel_id>) / Discord channel or thread link. No label means local.",
       }),
       text: Object.freeze({
         type: "string",
@@ -212,7 +212,13 @@ function formatAgentTargets(result) {
     if (target.peer && target.wildcard) {
       return `${target.project} (Peer Machine — any project; specify ${target.machine}:<project> or ${target.machine}:<project>/<thread>)`;
     }
-    if (target.peer) return `${target.project} (Peer Machine)`;
+    if (target.peer) {
+      if (typeof target.channel_live !== "boolean") return `${target.project} (Peer Machine)`;
+      const header = `${target.project} (Peer Machine · channel: ${target.channel_live ? "live" : "offline"})`;
+      const threads = Array.isArray(target.threads) ? target.threads : [];
+      if (threads.length === 0) return header;
+      return [header, ...threads.map((thread) => `  - ${target.project}/${thread.id}${thread.name ? ` (${thread.name})` : ""}`)].join("\n");
+    }
     const header = `${target.project} (channel: ${target.channel_live ? "live" : "offline"})`;
     const threads = Array.isArray(target.threads) ? target.threads : [];
     if (threads.length === 0) return header;

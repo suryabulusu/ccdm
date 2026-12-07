@@ -17,6 +17,77 @@ const CHANNEL_COMMAND = /^\/(?:thread|config|model)(?:\s|$)/;
 const ROOT_COMMAND = /^\/model(?:\s|$)/;
 const PUBLIC_THREAD = 11;
 const FORUM_TYPES = new Set([15, 16]);
+const CHANNEL_MENTION_RE = /<#([A-Za-z0-9_-]+)>(?! \(#)/g;
+const CHANNEL_NAME_POSITIVE_TTL_MS = 5 * 60 * 1000;
+const CHANNEL_NAME_NEGATIVE_TTL_MS = 60 * 1000;
+const CHANNEL_NAME_CACHE_LIMIT = 500;
+const channelNameCaches = new WeakMap();
+
+function getChannelNameCache(client) {
+  let cache = channelNameCaches.get(client);
+  if (!cache) {
+    cache = new Map();
+    channelNameCaches.set(client, cache);
+  }
+  return cache;
+}
+
+async function resolveChannelNameForMention(client, channelId) {
+  if (!client || !channelId) return null;
+  const cached = client.channels?.cache?.get?.(channelId);
+  if (typeof cached?.name === "string" && cached.name.trim().length > 0) {
+    return cached.name.trim();
+  }
+  if (typeof client.channels?.fetch !== "function") return null;
+  const fallbackCache = getChannelNameCache(client);
+  const now = Date.now();
+  const entry = fallbackCache.get(channelId);
+  if (entry && entry.expiresAt > now) {
+    return entry.name;
+  }
+  let fetched = null;
+  try {
+    fetched = await client.channels.fetch(channelId);
+  } catch {
+    fetched = null;
+  }
+  const name = typeof fetched?.name === "string" && fetched.name.trim().length > 0
+    ? fetched.name.trim()
+    : null;
+  if (fallbackCache.size >= CHANNEL_NAME_CACHE_LIMIT) {
+    const oldestKey = fallbackCache.keys().next().value;
+    if (oldestKey !== undefined) fallbackCache.delete(oldestKey);
+  }
+  fallbackCache.set(channelId, {
+    name,
+    expiresAt: now + (name ? CHANNEL_NAME_POSITIVE_TTL_MS : CHANNEL_NAME_NEGATIVE_TTL_MS),
+  });
+  return name;
+}
+
+// Annotates Discord `<#channel_id>` mentions with `(#channel-name)` for owner
+// messages delivered to a session or root. Never runs for guests, commands,
+// observer frames, or supervisor raw events.
+async function annotateChannelMentions(event, client) {
+  if (!event || event.event !== "message" || event.author?.is_owner !== true) return event;
+  if (typeof event.content !== "string" || !event.content.includes("<#") || !client) return event;
+  const ids = new Set();
+  for (const match of event.content.matchAll(CHANNEL_MENTION_RE)) {
+    ids.add(match[1]);
+  }
+  if (ids.size === 0) return event;
+  const names = new Map();
+  for (const id of ids) {
+    const name = await resolveChannelNameForMention(client, id);
+    if (name) names.set(id, name);
+  }
+  if (names.size === 0) return event;
+  const content = event.content.replace(CHANNEL_MENTION_RE, (full, id) => {
+    const name = names.get(id);
+    return name ? `${full} (#${name})` : full;
+  });
+  return content === event.content ? event : { ...event, content };
+}
 
 // The thread route of a public thread under a registered, non-`remote:`
 // project channel, or null for any other channel, thread or not. Type and
@@ -250,4 +321,11 @@ async function classifyReaction(table, reaction, user, botId = null, thread = nu
   };
 }
 
-module.exports = { classifyMessage, classifyReaction, observedMessage, supervisedMessage, threadRoute };
+module.exports = {
+  annotateChannelMentions,
+  classifyMessage,
+  classifyReaction,
+  observedMessage,
+  supervisedMessage,
+  threadRoute,
+};
