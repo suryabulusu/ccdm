@@ -5,10 +5,10 @@ import test from "node:test";
 
 import { injectDiscordMessage, waitForState } from "./support/bridge.js";
 import { platformGate } from "./support/platform.js";
-import { OWNER_ID, createRouterWorkspace, routerEnv, routerRegistry, routerWithWebhooks, runRouterCli } from "./support/router.js";
+import { OWNER_ID, createRouterWorkspace, routerEnv, routerRegistry, routerWithWebhooks, runRouterCli, seedThreads } from "./support/router.js";
 import { runScript } from "./support/runner.js";
 import { startFakeHost } from "./support/session-fixture.js";
-import { readState } from "./support/state.js";
+import { readState, updateState } from "./support/state.js";
 import { cleanup } from "./support/teardown.js";
 
 test.afterEach(cleanup);
@@ -330,4 +330,91 @@ test("restart-root --provider gemini respects registry auto-compact settings, ke
   assert.notEqual(ambiguous.exitCode, 0);
   assert.match(`${ambiguous.stdout}\n${ambiguous.stderr}`, /ROOT_GEMINI_CHANNEL_ID/);
   assert.equal(readState(workspace.stateDir).fixtures.tmux.sessions.root_agent.pid, beforePid);
+});
+
+test("root Gemini routing metadata includes channel_name, conversation_kind, project, and thread context across root channels, project channels, and project threads", async () => {
+  const workspace = geminiRootWorkspace({
+    projects: {
+      demo: {
+        channel_id: PROJECT_CHANNEL,
+        type: "claude",
+        transport: "router",
+        screen_name: "demo_claude",
+        session_id: null,
+        pid: null,
+      },
+      beta: {
+        channel_id: "beta-channel",
+        type: "claude",
+        transport: "router",
+        screen_name: "beta_claude",
+        session_id: null,
+        pid: null,
+      },
+    },
+  });
+  updateState(workspace.stateDir, (state) => {
+    state.fixtures.discord.channels = [
+      { id: ROOT_CHANNEL, name: "ccdm-root" },
+      { id: PROJECT_CHANNEL, name: "af-general" },
+      { id: "beta-channel", name: "" },
+    ];
+  });
+  seedThreads(workspace, {
+    "aws-thread": { type: 11, parentId: PROJECT_CHANNEL, name: "AWS stuff" },
+  });
+  agyPlan(workspace, {
+    sessionIds: [SESSION_ID],
+    turns: [
+      { reply: "root ok" },
+      { reply: "project ok" },
+      { reply: "thread ok" },
+      { reply: "beta ok" },
+    ],
+  });
+  await routerWithWebhooks(workspace, ["demo", "beta"]);
+
+  const started = await restartRootGemini(workspace);
+  assert.equal(started.exitCode, 0, started.stderr || started.stdout);
+
+  injectDiscordMessage(workspace, { id: "g-root", channelId: ROOT_CHANNEL, content: "status?",
+    author: { id: OWNER_ID, username: "Owner" } });
+  await waitForState(workspace, (next) => botMessages(next, ROOT_CHANNEL).length === 1, 15000);
+
+  injectDiscordMessage(workspace, { id: "g-proj", channelId: PROJECT_CHANNEL, content: "<@fixture-bot-user-id> restart this",
+    author: { id: OWNER_ID, username: "Owner" } });
+  await waitForState(workspace, (next) => botMessages(next, PROJECT_CHANNEL).length === 1, 15000);
+
+  injectDiscordMessage(workspace, { id: "g-thread", channelId: "aws-thread", content: "<@fixture-bot-user-id> restart this",
+    author: { id: OWNER_ID, username: "Owner" } });
+  await waitForState(workspace, (next) => botMessages(next, "aws-thread").length === 1, 15000);
+
+  injectDiscordMessage(workspace, { id: "g-unnamed", channelId: "beta-channel", content: "<@fixture-bot-user-id> check beta",
+    author: { id: OWNER_ID, username: "Owner" } });
+  await waitForState(workspace, (next) => botMessages(next, "beta-channel").length === 1, 15000);
+
+  const [rootPrompt, projPrompt, threadPrompt, unnamedPrompt] = promptTexts(workspace);
+  assert.match(rootPrompt, /^channel_id: root-channel$/m);
+  assert.match(rootPrompt, /^channel_name: ccdm-root$/m);
+  assert.match(rootPrompt, /^conversation_kind: root_channel$/m);
+  assert.match(rootPrompt, /^project: root$/m);
+  assert.doesNotMatch(rootPrompt, /^thread_id:/m);
+
+  assert.match(projPrompt, /^channel_id: demo-channel$/m);
+  assert.match(projPrompt, /^channel_name: af-general$/m);
+  assert.match(projPrompt, /^conversation_kind: project_channel$/m);
+  assert.match(projPrompt, /^project: demo$/m);
+  assert.doesNotMatch(projPrompt, /^thread_id:/m);
+
+  assert.match(threadPrompt, /^channel_id: aws-thread$/m);
+  assert.match(threadPrompt, /^channel_name: AWS stuff$/m);
+  assert.match(threadPrompt, /^conversation_kind: project_thread$/m);
+  assert.match(threadPrompt, /^project: demo$/m);
+  assert.match(threadPrompt, /^thread_id: aws-thread$/m);
+  assert.match(threadPrompt, /^parent_channel_id: demo-channel$/m);
+
+  assert.match(unnamedPrompt, /^channel_id: beta-channel$/m);
+  assert.match(unnamedPrompt, /^channel_name: beta-channel$/m);
+  assert.match(unnamedPrompt, /^conversation_kind: project_channel$/m);
+  assert.match(unnamedPrompt, /^project: beta$/m);
 });

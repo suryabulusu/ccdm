@@ -15,6 +15,7 @@ import {
   routerRegistry,
   routerWithWebhooks,
   runRouterCli,
+  seedThreads,
   startRefusingRouter,
   waitFor,
 } from "./support/router.js";
@@ -95,9 +96,11 @@ test("owner messages in a root channel and owner bot mentions in a project chann
   await waitFor(() => demo.events.some((event) => event.message_id === "fence"), () => "the fence message at demo", 10000);
   assert.deepEqual(done.fixtures.claude.channelNotifications, [
     { content: "status of every project?", meta: {
-      chat_id: "root-channel", message_id: "in-root", user: "Owner", user_id: OWNER_ID, sender: "owner", ts: "2026-09-29T10:00:00.000Z" } },
+      chat_id: "root-channel", channel_name: "channel-root-channel", conversation_kind: "root_channel", project: "root",
+      message_id: "in-root", user: "Owner", user_id: OWNER_ID, sender: "owner", ts: "2026-09-29T10:00:00.000Z" } },
     { content: `<@${BOT_ID}> restart demo`, meta: {
-      chat_id: "demo-channel", message_id: "mention", user: "Owner", user_id: OWNER_ID, sender: "owner", ts: "2026-09-29T10:01:00.000Z" } },
+      chat_id: "demo-channel", channel_name: "channel-demo-channel", conversation_kind: "project_channel", project: "demo",
+      message_id: "mention", user: "Owner", user_id: OWNER_ID, sender: "owner", ts: "2026-09-29T10:01:00.000Z" } },
   ]);
   assert.deepEqual(demo.events.map((event) => event.message_id), ["fence"]);
   assert.equal(fs.existsSync(path.join(workspace.routerStateDir, "launches", ".root", "activity.json")), false);
@@ -230,4 +233,63 @@ test("/model in a root channel is answered by root Claude's channel server from 
       `Root's session:\nProvider: claude\nModel: account default\nThinking: high (home config)\nAccount: ${path.join("~", ".claude")}` },
   ]);
   assert.deepEqual(done.fixtures.claude.channelNotifications.map(({ meta }) => meta.message_id), ["after"]);
+});
+
+test("root Claude notifications include channel_name, conversation_kind, project, and thread routing attributes across root channels, project channels, and project threads", async () => {
+  const workspace = rootWorkspace();
+  updateState(workspace.stateDir, (state) => {
+    state.fixtures.discord.channels = [
+      { id: "root-channel", name: "ccdm-root" },
+      { id: "demo-channel", name: "af-general" },
+      { id: "beta-channel", name: "" },
+    ];
+  });
+  seedThreads(workspace, {
+    "aws-thread": { type: 11, parentId: "demo-channel", name: "AWS stuff" },
+  });
+  await routerWithWebhooks(workspace, ["demo"]);
+  const restarted = await restartRoot(workspace);
+  assert.equal(restarted.exitCode, 0, restarted.stderr || restarted.stdout);
+
+  injectDiscordMessage(workspace, { id: "m-root", channelId: "root-channel", content: "status?",
+    createdTimestamp: Date.parse("2026-09-29T10:00:00.000Z"), author: { id: OWNER_ID, username: "Owner" } });
+  injectDiscordMessage(workspace, { id: "m-proj", channelId: "demo-channel", content: `<@${BOT_ID}> restart this`,
+    createdTimestamp: Date.parse("2026-09-29T10:01:00.000Z"), author: { id: OWNER_ID, username: "Owner" } });
+  injectDiscordMessage(workspace, { id: "m-thread", channelId: "aws-thread", content: `<@${BOT_ID}> restart this`,
+    createdTimestamp: Date.parse("2026-09-29T10:02:00.000Z"), author: { id: OWNER_ID, username: "Owner" } });
+  injectDiscordMessage(workspace, { id: "m-unnamed", channelId: "beta-channel", content: `<@${BOT_ID}> check beta`,
+    createdTimestamp: Date.parse("2026-09-29T10:03:00.000Z"), author: { id: OWNER_ID, username: "Owner" } });
+
+  const done = await waitForState(workspace, (next) => next.fixtures.claude.channelNotifications?.length >= 4, 10000);
+  assert.deepEqual(done.fixtures.claude.channelNotifications, [
+    {
+      content: "status?",
+      meta: {
+        chat_id: "root-channel", channel_name: "ccdm-root", conversation_kind: "root_channel", project: "root",
+        message_id: "m-root", user: "Owner", user_id: OWNER_ID, sender: "owner", ts: "2026-09-29T10:00:00.000Z",
+      },
+    },
+    {
+      content: `<@${BOT_ID}> restart this`,
+      meta: {
+        chat_id: "demo-channel", channel_name: "af-general", conversation_kind: "project_channel", project: "demo",
+        message_id: "m-proj", user: "Owner", user_id: OWNER_ID, sender: "owner", ts: "2026-09-29T10:01:00.000Z",
+      },
+    },
+    {
+      content: `<@${BOT_ID}> restart this`,
+      meta: {
+        chat_id: "aws-thread", channel_name: "AWS stuff", conversation_kind: "project_thread", project: "demo",
+        thread_id: "aws-thread", parent_channel_id: "demo-channel",
+        message_id: "m-thread", user: "Owner", user_id: OWNER_ID, sender: "owner", ts: "2026-09-29T10:02:00.000Z",
+      },
+    },
+    {
+      content: `<@${BOT_ID}> check beta`,
+      meta: {
+        chat_id: "beta-channel", conversation_kind: "project_channel", project: "beta",
+        message_id: "m-unnamed", user: "Owner", user_id: OWNER_ID, sender: "owner", ts: "2026-09-29T10:03:00.000Z",
+      },
+    },
+  ]);
 });

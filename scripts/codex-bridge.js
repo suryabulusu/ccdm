@@ -1383,12 +1383,24 @@ async function transcribeAudioAttachment(att) {
   }
 }
 
+function rootConversationKind(msg) {
+  if (msg.threadId) return "project_thread";
+  if (msg.isRootChannel === true || msg.project === "root") return "root_channel";
+  if (msg.project) return "project_channel";
+  return null;
+}
+
 function rootRoutingContext(msg, text, channelScopeToken) {
-  const channelName = msg.channel?.name || msg.channel?.id || "unknown";
+  const channelName = String(msg.channel?.name || msg.channel?.id || "unknown").replace(/[\r\n]+/g, " ");
+  const conversationKind = rootConversationKind(msg);
   return [
     "Discord routing metadata:",
     `channel_id: ${msg.channel.id}`,
     `channel_name: ${channelName}`,
+    ...(conversationKind ? [`conversation_kind: ${conversationKind}`] : []),
+    ...(msg.project ? [`project: ${msg.project}`] : []),
+    ...(msg.threadId ? [`thread_id: ${msg.threadId}`] : []),
+    ...(msg.parentChannelId ? [`parent_channel_id: ${msg.parentChannelId}`] : []),
     `message_id: ${msg.id}`,
     `author_id: ${msg.author.id}`,
     `author_name: ${msg.author.username}`,
@@ -1468,6 +1480,10 @@ function buildReactionInput(reaction, user) {
     id: reaction.message.id,
     author: user,
     channel: { id: channelId, name: reaction.message.channel.name },
+    ...(reaction.message.project ? { project: reaction.message.project } : {}),
+    ...(typeof reaction.message.isRootChannel === "boolean" ? { isRootChannel: reaction.message.isRootChannel } : {}),
+    ...(reaction.message.threadId ? { threadId: reaction.message.threadId } : {}),
+    ...(reaction.message.parentChannelId ? { parentChannelId: reaction.message.parentChannelId } : {}),
   };
   const channelScopeToken = ROOT_MULTI_CHANNEL
     ? createDiscordChannelScopeToken(msg)

@@ -80,13 +80,20 @@ function createRouterTransport({ project, role = "project", keyFile, launchDir, 
   let contextPct;
 
   const root = role === "root";
-  const channel = (channelId) => ({ id: channelId, name: root ? channelId : project });
+  const channel = (channelId, channelName = null) => ({
+    id: channelId,
+    name: root ? (channelName || channelId) : project,
+  });
 
   function toMessage(event, content = event.content) {
     return {
       id: event.message_id,
       content,
-      channel: channel(event.channel_id),
+      channel: channel(event.channel_id, event.channel_name),
+      ...(event.project ? { project: event.project } : {}),
+      ...(typeof event.is_root_channel === "boolean" ? { isRootChannel: event.is_root_channel } : {}),
+      ...(event.thread_id ? { threadId: event.thread_id } : {}),
+      ...(event.parent_channel_id ? { parentChannelId: event.parent_channel_id } : {}),
       author: { id: event.author.id, bot: false, username: event.author.name },
       mentionedUserIds: [],
       attachments: (event.attachments || []).map((att) => ({
@@ -111,7 +118,11 @@ function createRouterTransport({ project, role = "project", keyFile, launchDir, 
           message: {
             id: event.message_id,
             content: event.message_content || "",
-            channel: channel(event.channel_id),
+            channel: channel(event.channel_id, event.channel_name),
+            ...(event.project ? { project: event.project } : {}),
+            ...(typeof event.is_root_channel === "boolean" ? { isRootChannel: event.is_root_channel } : {}),
+            ...(event.thread_id ? { threadId: event.thread_id } : {}),
+            ...(event.parent_channel_id ? { parentChannelId: event.parent_channel_id } : {}),
             author: event.message_author_id ? { id: event.message_author_id } : null,
             webhookId: event.message_webhook_id || null,
             fromBot: event.message_from_bot === true,

@@ -102,7 +102,7 @@ const INSTRUCTIONS = [
 const ROOT_INSTRUCTIONS = [
   ...INSTRUCTIONS.split("\n").slice(0, 5),
   "",
-  "You are the CCDM root agent. Messages arrive from root channels and from bot mentions in registered project channels. fetch_messages, read_last_x_messages_in_channel, and export_message_range read any root or registered project channel; reply, react, and edit_message act there as the root bot.",
+  "You are the CCDM root agent. Messages arrive from root channels and from bot mentions in registered project channels or project threads, with channel_name, conversation_kind (root_channel, project_channel, or project_thread), project, and (in threads) thread_id and parent_channel_id attributes on the <channel> tag. fetch_messages, read_last_x_messages_in_channel, and export_message_range read any root or registered project channel; reply, react, and edit_message act there as the root bot.",
 ].join("\n");
 const AGENT_MESSAGE_INSTRUCTIONS = [
   'Agent Messages arrive as <channel source="ccdm" sender="agent" agent_message="request|reply|notice" request_id="..." from_project="..." from_conversation="..." user="..." ts="..."> (with machine="..." when from or about a Peer Machine, and message_id when a record post exists).',
@@ -533,6 +533,24 @@ function senderMeta(author) {
   return typeof author?.is_owner === "boolean" ? { sender: author.is_owner ? "owner" : "guest" } : {};
 }
 
+function rootRoutingMeta(event) {
+  if (!ROOT) return {};
+  const conversationKind = event.thread_id
+    ? "project_thread"
+    : (event.is_root_channel === true || event.project === "root")
+      ? "root_channel"
+      : event.project
+        ? "project_channel"
+        : null;
+  return {
+    ...(event.channel_name ? { channel_name: event.channel_name } : {}),
+    ...(conversationKind ? { conversation_kind: conversationKind } : {}),
+    ...(event.project ? { project: event.project } : {}),
+    ...(event.thread_id ? { thread_id: event.thread_id } : {}),
+    ...(event.parent_channel_id ? { parent_channel_id: event.parent_channel_id } : {}),
+  };
+}
+
 function notification(kind, event) {
   if (kind === "agent_message") {
     const party = event.from || event.target;
@@ -558,7 +576,8 @@ function notification(kind, event) {
     return {
       content: event.content || (event.attachments?.length ? "(attachment)" : ""),
       meta: {
-        chat_id: event.channel_id, message_id: event.message_id, user: event.author.name, user_id: event.author.id,
+        chat_id: event.channel_id, ...rootRoutingMeta(event),
+        message_id: event.message_id, user: event.author.name, user_id: event.author.id,
         ...senderMeta(event.author), ts: event.ts, ...attachmentMeta(event.attachments),
       },
     };
@@ -566,7 +585,8 @@ function notification(kind, event) {
   return {
     content: `(reacted ${event.emoji})`,
     meta: {
-      chat_id: event.channel_id, message_id: event.message_id, user: event.user.name, user_id: event.user.id,
+      chat_id: event.channel_id, ...rootRoutingMeta(event),
+      message_id: event.message_id, user: event.user.name, user_id: event.user.id,
       ...senderMeta(event.user), ts: event.ts, reaction: event.emoji,
     },
   };

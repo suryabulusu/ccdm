@@ -18,6 +18,10 @@ const ROOT_COMMAND = /^\/model(?:\s|$)/;
 const PUBLIC_THREAD = 11;
 const FORUM_TYPES = new Set([15, 16]);
 
+function channelName(channel) {
+  return typeof channel?.name === "string" && channel.name.trim() ? channel.name : null;
+}
+
 // The thread route of a public thread under a registered, non-`remote:`
 // project channel, or null for any other channel, thread or not. Type and
 // parent come from the payload or cache, else from a channel fetch.
@@ -27,9 +31,11 @@ async function threadRoute(table, channelId, channel, client) {
   if (thread?.type !== PUBLIC_THREAD || FORUM_TYPES.has(thread.parent?.type)) return null;
   const parent = table.channels.get(String(thread.parentId));
   if (!parent || parent.remote) return null;
+  const name = channelName(thread);
   return {
     project: parent.project, channel_id: channelId, thread_id: channelId, parent_channel_id: parent.channel_id,
     webhook_id: parent.webhook_id, guests: parent.guests,
+    ...(name ? { channel_name: name } : {}),
   };
 }
 
@@ -49,11 +55,18 @@ function addressesRoot(message) {
   return Boolean(message.reference?.messageId) && message.mentions?.repliedUser?.id === botId;
 }
 
-function messageEvent(route, author, message) {
+function messageEvent(route, author, message, { root = false } = {}) {
+  const name = root ? (channelName(message.channel) || route.channel_name || null) : null;
   return {
     event: "message",
     message_id: message.id,
     channel_id: route.channel_id,
+    ...(root ? {
+      ...(name ? { channel_name: name } : {}),
+      project: route.project,
+      is_root_channel: route.project === "root",
+      ...(route.thread_id ? { thread_id: route.thread_id, parent_channel_id: route.parent_channel_id } : {}),
+    } : {}),
     author,
     content: String(message.content || ""),
     attachments: [...message.attachments.values()].map(attachment => ({
@@ -85,7 +98,7 @@ function classifyMessage(table, message, thread = null) {
       return { route, root: true, event: { event: "command", command: "model", message_id: message.id,
         channel_id: channelId, author, ts: new Date(message.createdTimestamp).toISOString() } };
     }
-    return { route, root: true, event: messageEvent(route, author, message) };
+    return { route, root: true, event: messageEvent(route, author, message, { root: true }) };
   }
   const route = table.channels.get(channelId);
   if (!route) return null;
@@ -94,7 +107,7 @@ function classifyMessage(table, message, thread = null) {
   if (!author) return null;
   // 4. Addressing the bot is for root only; a guest doing it reaches no one.
   if (addressesRoot(message)) {
-    return author.is_owner ? { route, root: true, event: messageEvent(route, author, message) } : null;
+    return author.is_owner ? { route, root: true, event: messageEvent(route, author, message, { root: true }) } : null;
   }
   const base = {
     message_id: message.id,
@@ -136,7 +149,7 @@ function classifyThreadMessage(table, message, route, user) {
   const author = allowedAuthor(new Set(route.guests), table, user);
   if (!author) return null;
   if (addressesRoot(message)) {
-    return author.is_owner ? { route, root: true, event: messageEvent(route, author, message) } : null;
+    return author.is_owner ? { route, root: true, event: messageEvent(route, author, message, { root: true }) } : null;
   }
   const content = String(message.content || "").trim();
   if (SUPERVISOR_COMMAND.test(content)) return { route, supervisor: true, event: threadCommand(route, author, message) };
@@ -227,6 +240,7 @@ async function classifyReaction(table, reaction, user, botId = null, thread = nu
   if (reaction.message.partial) await reaction.message.fetch();
   const webhookId = reaction.message.webhookId ? String(reaction.message.webhookId) : null;
   const authorId = reaction.message.author?.id ? String(reaction.message.author.id) : null;
+  const name = root ? channelName(reaction.message.channel) : null;
   return {
     route,
     ...(root ? { root: true } : {}),
@@ -235,6 +249,11 @@ async function classifyReaction(table, reaction, user, botId = null, thread = nu
       event: "reaction",
       message_id: reaction.message.id,
       channel_id: route.channel_id,
+      ...(root ? {
+        ...(name ? { channel_name: name } : {}),
+        project: route.project,
+        is_root_channel: true,
+      } : {}),
       emoji: reaction.emoji.name,
       // Which webhook posted the message, if any, so a session can tell its
       // own Project Identity's messages apart.

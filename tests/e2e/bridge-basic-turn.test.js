@@ -17,7 +17,7 @@ import {
   waitForState,
 } from "./support/bridge.js";
 import { assertPrivate, platformGate, privateTempRoot } from "./support/platform.js";
-import { routerEnv, runRouterCli, startBridge } from "./support/router.js";
+import { routerEnv, runRouterCli, seedThreads, startBridge } from "./support/router.js";
 import { startFakeHost } from "./support/session-fixture.js";
 import { readState, seedRegistry, updateState, writeState } from "./support/state.js";
 import { cleanup } from "./support/teardown.js";
@@ -1992,6 +1992,83 @@ test("root's channel scope file is private and each rewrite replaces it whole un
   }
   assert.deepEqual(entries, ["active"]);
   assertPrivate(scopeFile);
+  await bridge.stop();
+});
+
+test("root Codex routing metadata includes real channel_name, conversation_kind, project, and thread context across root channels, project channels, and project threads", async () => {
+  const workspace = createBridgeWorkspace();
+  seedRegistry(workspace, {
+    discord_user_id: "allowed-user-id",
+    guild_id: "guild-id",
+    root_channels: ["root-channel"],
+    projects: {
+      demo: { channel_id: "demo-channel", type: "claude", transport: "router", path: workspace.tmpDir },
+      beta: { channel_id: "beta-channel", type: "claude", transport: "router", path: workspace.tmpDir },
+    },
+  });
+  updateState(workspace.stateDir, (state) => {
+    state.fixtures.discord.channels = [
+      { id: "root-channel", name: "ccdm-root" },
+      { id: "demo-channel", name: "af-general" },
+      { id: "beta-channel", name: "" },
+    ];
+  });
+  seedThreads(workspace, {
+    "aws-thread": { type: 11, parentId: "demo-channel", name: "AWS stuff" },
+  });
+  const codex = await startFakeCodexServer(workspace, {
+    turns: [
+      { delta: "root ok" },
+      { delta: "project ok" },
+      { delta: "thread ok" },
+      { delta: "beta ok" },
+    ],
+  });
+  const bridge = await startBridge(workspace, {
+    root: true, allowedUserIds: ["allowed-user-id"], botAppId: ROOT_BOT_USER_ID, rootBotAppId: ROOT_BOT_USER_ID,
+    channelId: "root-channel", port: codex.port, env: { CODEX_BRIDGE_TEXT_REPLY_FALLBACK: "1" },
+  });
+  await bridge.waitForOutput(/Root routing active for 1 configured channel/, 7000);
+  const turns = () => codex.clientMessages.filter((m) => m.method === "turn/start" &&
+    m.params.input?.[0]?.text?.startsWith("Discord routing metadata:"));
+
+  await injectMessageUntil(workspace, { id: "c-root", channelId: "root-channel", content: "status?" },
+    () => turns().length === 1);
+  await waitForFinishedTurns(bridge, 1);
+  await injectMessageUntil(workspace, { id: "c-proj", channelId: "demo-channel", content: `<@${ROOT_BOT_USER_ID}> restart this` },
+    () => turns().length === 2);
+  await waitForFinishedTurns(bridge, 2);
+  await injectMessageUntil(workspace, { id: "c-thread", channelId: "aws-thread", content: `<@${ROOT_BOT_USER_ID}> restart this` },
+    () => turns().length === 3);
+  await waitForFinishedTurns(bridge, 3);
+  await injectMessageUntil(workspace, { id: "c-unnamed", channelId: "beta-channel", content: `<@${ROOT_BOT_USER_ID}> check beta` },
+    () => turns().length === 4);
+  await waitForFinishedTurns(bridge, 4);
+
+  const [rootTurn, projTurn, threadTurn, unnamedTurn] = turns().map((turn) => turn.params.input[0].text);
+  assert.match(rootTurn, /^channel_id: root-channel$/m);
+  assert.match(rootTurn, /^channel_name: ccdm-root$/m);
+  assert.match(rootTurn, /^conversation_kind: root_channel$/m);
+  assert.match(rootTurn, /^project: root$/m);
+  assert.doesNotMatch(rootTurn, /^thread_id:/m);
+
+  assert.match(projTurn, /^channel_id: demo-channel$/m);
+  assert.match(projTurn, /^channel_name: af-general$/m);
+  assert.match(projTurn, /^conversation_kind: project_channel$/m);
+  assert.match(projTurn, /^project: demo$/m);
+  assert.doesNotMatch(projTurn, /^thread_id:/m);
+
+  assert.match(threadTurn, /^channel_id: aws-thread$/m);
+  assert.match(threadTurn, /^channel_name: AWS stuff$/m);
+  assert.match(threadTurn, /^conversation_kind: project_thread$/m);
+  assert.match(threadTurn, /^project: demo$/m);
+  assert.match(threadTurn, /^thread_id: aws-thread$/m);
+  assert.match(threadTurn, /^parent_channel_id: demo-channel$/m);
+
+  assert.match(unnamedTurn, /^channel_id: beta-channel$/m);
+  assert.match(unnamedTurn, /^channel_name: beta-channel$/m);
+  assert.match(unnamedTurn, /^conversation_kind: project_channel$/m);
+  assert.match(unnamedTurn, /^project: beta$/m);
   await bridge.stop();
 });
 
