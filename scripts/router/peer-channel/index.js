@@ -7,15 +7,21 @@ const { envMs } = require("../deadlines.js");
 const { DiscordError, discordRequest, onDiscordResponse, withDeadline } = require("../discord-rest.js");
 const { peerLabelForBot } = require("../registry.js");
 const {
+  formatPeerDirectoryParts,
   formatPeerReplyParts,
   formatPeerRequestParts,
+  isValidDirectoryEnvelope,
   isValidReplyEnvelope,
   isValidRequestEnvelope,
   parsePeerMessage,
+  sha256Hex,
   stripPartEnd,
+  validateDirectoryPayload,
 } = require("./envelope.js");
 
 const ALLOWED_MENTIONS = Object.freeze({ parse: [] });
+const DEFAULT_DIRECTORY_DEBOUNCE_MS = 5000;
+const DIRECTORY_FALLBACK_FETCH_LIMIT = 50;
 const DISCORD_EPOCH_MS = 1420070400000n;
 const DISCORD_UNKNOWN_CHANNEL = 10003;
 const DISCORD_UNKNOWN_MESSAGE = 10008;
@@ -113,7 +119,14 @@ function peerPostNonce(requestId, kind, partNumber) {
     .slice(0, 24);
 }
 
-function createPeerChannel({ context, getTable = null, log }) {
+function createPeerChannel({
+  context,
+  gateway = null,
+  getTable = null,
+  log,
+  buildLocalDirectory = null,
+  directoryDebounceMs = null,
+}) {
   const pendingTimers = new Set();
   // Serialized inbound queue for every Peer Channel message and reaction.
   let inboundQueue = Promise.resolve();
@@ -121,6 +134,12 @@ function createPeerChannel({ context, getTable = null, log }) {
   let catchUpQueue = Promise.resolve();
   // Multi-part assembly buffer keyed by `${fromMachine}:${kind}:${id}`.
   const assemblies = new Map();
+  // Latest validated directory per peer machine label.
+  const peerDirectories = new Map();
+  let directoryDebounceTimer = null;
+  let directoryPublishQueue = Promise.resolve();
+  let lastPublishedHash = null;
+  let lastPublishedChannelId = null;
   // Estimated offset `T_discord - T_local` in ms, learned from Discord's own responses.
   let clockOffsetMs = null;
   let clockOffsetHighMs = null;
@@ -253,6 +272,254 @@ function createPeerChannel({ context, getTable = null, log }) {
     handlers = { ...handlers, ...nextHandlers };
   }
 
+  function ownBotUserId() {
+    return context.bot?.id ?? context.discord?.client?.user?.id ?? null;
+  }
+
+  function isConfiguredNonOwnPeer(table, peerLabel) {
+    if (!table?.peers || typeof peerLabel !== "string" || !peerLabel || peerLabel === table.machineLabel) {
+      return false;
+    }
+    const peer = table.peers.get(peerLabel);
+    if (!peer) return false;
+    const ownId = ownBotUserId();
+    if (ownId && String(peer.bot_user_id) === String(ownId)) return false;
+    return true;
+  }
+
+  function hasConfiguredNonOwnPeer(table) {
+    if (!table?.peers) return false;
+    for (const peerLabel of table.peers.keys()) {
+      if (isConfiguredNonOwnPeer(table, peerLabel)) return true;
+    }
+    return false;
+  }
+
+  function hasMissingPeerDirectory(table) {
+    if (!table?.peers) return false;
+    for (const peerLabel of table.peers.keys()) {
+      if (isConfiguredNonOwnPeer(table, peerLabel) && !peerDirectories.has(peerLabel)) return true;
+    }
+    return false;
+  }
+
+  function isGatewayReady() {
+    const gw = gateway ?? context?.gateway ?? null;
+    if (gw) return gw.state === "ready";
+    if (typeof context?.discord?.client?.isReady === "function") {
+      return Boolean(context.discord.client.isReady());
+    }
+    if (context?.bot) return Boolean(context.bot.id);
+    return true;
+  }
+
+  function resolveDirectoryDebounceMs() {
+    if (typeof directoryDebounceMs === "number" && Number.isFinite(directoryDebounceMs) && directoryDebounceMs >= 0) {
+      return directoryDebounceMs;
+    }
+    const raw = process.env.CCDM_ROUTER_PEER_DIRECTORY_DEBOUNCE_MS;
+    if (raw !== undefined && raw !== "") {
+      const parsed = Number(raw);
+      if (Number.isFinite(parsed) && parsed >= 0) return parsed;
+    }
+    return DEFAULT_DIRECTORY_DEBOUNCE_MS;
+  }
+
+  function cloneDirectory(entry) {
+    return {
+      machine: entry.machine,
+      generated_at: entry.generated_at,
+      updated_at: entry.updated_at,
+      root: {
+        enabled: entry.root.enabled,
+        live: entry.root.live,
+        channel_ids: [...entry.root.channel_ids],
+      },
+      projects: entry.projects.map(proj => ({
+        project: proj.project,
+        channel_id: proj.channel_id,
+        channel_live: proj.channel_live,
+        threads: proj.threads.map(thread => ({ id: thread.id, name: thread.name })),
+      })),
+    };
+  }
+
+  function handleInboundDirectory(assembled) {
+    if (closed || !assembled || typeof assembled.text !== "string") return;
+    if (assembled.text.length !== assembled.chars) return;
+    if (!assembled.sha256 || sha256Hex(assembled.text) !== assembled.sha256) return;
+
+    const payload = validateDirectoryPayload(assembled.text);
+    if (!payload) return;
+
+    const generatedAtMs = Date.parse(assembled.generatedAt);
+    if (!Number.isFinite(generatedAtMs) || !Number.isFinite(assembled.part1TimestampMs)) return;
+
+    const existing = peerDirectories.get(assembled.fromMachine);
+    if (existing) {
+      if (generatedAtMs < existing._generatedAtMs) return;
+      if (generatedAtMs === existing._generatedAtMs && assembled.part1TimestampMs < existing._part1TimestampMs) return;
+    }
+
+    peerDirectories.set(assembled.fromMachine, {
+      machine: assembled.fromMachine,
+      generated_at: assembled.generatedAt,
+      updated_at: new Date().toISOString(),
+      root: payload.root,
+      projects: payload.projects,
+      _generatedAtMs: generatedAtMs,
+      _part1TimestampMs: assembled.part1TimestampMs,
+    });
+  }
+
+  function getPeerDirectory(peerLabel) {
+    if (typeof peerLabel !== "string" || !peerLabel) return null;
+    const table = getTable?.() ?? null;
+    if (!isConfiguredNonOwnPeer(table, peerLabel)) return null;
+    const entry = peerDirectories.get(peerLabel);
+    return entry ? cloneDirectory(entry) : null;
+  }
+
+  function getAllPeerDirectories() {
+    const table = getTable?.() ?? null;
+    const result = {};
+    for (const [peerLabel, entry] of peerDirectories) {
+      if (!isConfiguredNonOwnPeer(table, peerLabel)) continue;
+      result[peerLabel] = cloneDirectory(entry);
+    }
+    return result;
+  }
+
+  function lookupPeerChannel(channelId) {
+    if (channelId === undefined || channelId === null) return null;
+    const id = String(channelId).trim();
+    if (!id) return null;
+    const table = getTable?.() ?? null;
+    if (!table?.peers) return null;
+    for (const [peerLabel, entry] of peerDirectories) {
+      if (!isConfiguredNonOwnPeer(table, peerLabel)) continue;
+      if (entry.root.enabled && entry.root.channel_ids.includes(id)) {
+        return { machine: entry.machine, project: "root", is_root: true };
+      }
+      for (const proj of entry.projects) {
+        if (proj.channel_id === id) {
+          return { machine: entry.machine, project: proj.project };
+        }
+        for (const thread of proj.threads) {
+          if (thread.id === id) {
+            return { machine: entry.machine, project: proj.project, thread: thread.id };
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  function getDirectorySummary() {
+    const table = getTable?.() ?? null;
+    const summary = {};
+    for (const [peerLabel, entry] of peerDirectories) {
+      if (!isConfiguredNonOwnPeer(table, peerLabel)) continue;
+      summary[peerLabel] = {
+        updated_at: entry.updated_at,
+        generated_at: entry.generated_at,
+        root_enabled: entry.root.enabled,
+        root_live: entry.root.live,
+        project_count: entry.projects.length,
+        live_project_count: entry.projects.filter(proj => proj.channel_live).length,
+      };
+    }
+    return summary;
+  }
+
+  async function publishLocalDirectory(reason) {
+    if (closed || typeof buildLocalDirectory !== "function") return false;
+    if (!isGatewayReady()) return false;
+    const table = getTable?.() ?? null;
+    if (!table?.machineLabel || !table?.peerChannelId) return false;
+    if (!hasConfiguredNonOwnPeer(table)) return false;
+
+    let rawPayload;
+    try {
+      rawPayload = await buildLocalDirectory();
+    } catch (error) {
+      log?.(`peer_directory_build_failed reason=${reason} error=${error.message}`);
+      return false;
+    }
+    if (closed) return false;
+
+    const payload = validateDirectoryPayload(rawPayload);
+    if (!payload) {
+      log?.(`peer_directory_publish_invalid reason=${reason}`);
+      return false;
+    }
+
+    const serialized = JSON.stringify(payload);
+    const hash = sha256Hex(serialized);
+    if (hash === lastPublishedHash && table.peerChannelId === lastPublishedChannelId) {
+      return false;
+    }
+
+    const directoryId = `dir-${hash.slice(0, 12)}`;
+    const generatedAt = new Date().toISOString();
+    const formatted = formatPeerDirectoryParts({
+      directoryId,
+      fromMachine: table.machineLabel,
+      generatedAt,
+      payload,
+    });
+    if (!formatted || !Array.isArray(formatted.messages) || formatted.messages.length === 0) {
+      log?.(`peer_directory_format_failed reason=${reason} id=${directoryId}`);
+      return false;
+    }
+
+    try {
+      for (let index = 0; index < formatted.messages.length; index += 1) {
+        if (closed) return false;
+        const nonce = peerPostNonce(directoryId, "directory", index + 1);
+        await withDeadline(null, () => discordRequest("POST", `/channels/${table.peerChannelId}/messages`, {
+          token: context.token,
+          body: {
+            content: formatted.messages[index],
+            allowed_mentions: ALLOWED_MENTIONS,
+            nonce,
+            enforce_nonce: true,
+          },
+        }));
+      }
+      if (closed) return false;
+      lastPublishedHash = hash;
+      lastPublishedChannelId = table.peerChannelId;
+      log?.(`peer_directory_published reason=${reason} id=${directoryId} parts=${formatted.messages.length} projects=${payload.projects.length}`);
+      return true;
+    } catch (error) {
+      log?.(`peer_directory_publish_failed reason=${reason} id=${directoryId} error=${error.message}`);
+      return false;
+    }
+  }
+
+  function scheduleDirectoryPublish(reason = "change") {
+    if (closed || typeof buildLocalDirectory !== "function") return;
+    if (directoryDebounceTimer !== null) {
+      clearTimeout(directoryDebounceTimer);
+      pendingTimers.delete(directoryDebounceTimer);
+      directoryDebounceTimer = null;
+    }
+    const delayMs = resolveDirectoryDebounceMs();
+    const timer = setTimeout(() => {
+      pendingTimers.delete(timer);
+      if (directoryDebounceTimer === timer) directoryDebounceTimer = null;
+      if (closed) return;
+      directoryPublishQueue = directoryPublishQueue
+        .then(() => publishLocalDirectory(reason))
+        .catch(error => {
+          log?.(`peer_directory_publish_failed reason=${reason} error=${error.message}`);
+        });
+    }, delayMs);
+    directoryDebounceTimer = timer;
+    pendingTimers.add(timer);
+  }
+
   function pruneAssemblies(localNow, discordNow) {
     const maxAgeMs = MAX_TIMEOUT_MINUTES * minuteMs();
     for (const [key, entry] of assemblies) {
@@ -363,6 +630,31 @@ function createPeerChannel({ context, getTable = null, log }) {
     };
   }
 
+  function buildAssembledDirectory(entry, senderPeerLabel, peerChannelId) {
+    const envelope = entry.envelope;
+    const total = envelope.parts;
+    const bodies = [];
+    let partEndValid = true;
+    for (let part = 1; part <= total; part += 1) {
+      const piece = entry.parts.get(part);
+      if (!piece) return null;
+      const stripped = stripPartEnd(piece.body, envelope.part_end);
+      if (!stripped.ok) partEndValid = false;
+      bodies.push(stripped.body);
+    }
+    return {
+      peerChannelId,
+      fromMachine: senderPeerLabel,
+      directoryId: envelope.id,
+      generatedAt: envelope.generated_at,
+      part1MessageId: entry.part1MessageId,
+      part1TimestampMs: entry.part1TimestampMs,
+      chars: envelope.chars,
+      sha256: partEndValid ? envelope.sha256 : null,
+      text: bodies.join(""),
+    };
+  }
+
   const inboundKinds = Object.assign(Object.create(null), {
     request: {
       isValidEnvelope: isValidRequestEnvelope,
@@ -413,9 +705,27 @@ function createPeerChannel({ context, getTable = null, log }) {
       buildAssembled: buildAssembledReply,
       deliver: assembled => handlers.onReply?.(assembled),
     },
+    directory: {
+      requiresToMachine: false,
+      isValidEnvelope: isValidDirectoryEnvelope,
+      isKnown: () => false,
+      buildSinglePart: ({ channelId, senderPeerLabel, envelope, messageId, part1TimestampMs, stripped }) => ({
+        peerChannelId: channelId,
+        fromMachine: senderPeerLabel,
+        directoryId: envelope.id,
+        generatedAt: envelope.generated_at,
+        part1MessageId: messageId,
+        part1TimestampMs,
+        chars: envelope.chars,
+        sha256: stripped.ok ? envelope.sha256 : null,
+        text: stripped.body,
+      }),
+      buildAssembled: buildAssembledDirectory,
+      deliver: assembled => handleInboundDirectory(assembled),
+    },
   });
 
-  async function processInboundMessage(message, { onlyReplyForRequestId = null, fromStartupCatchUp = false } = {}) {
+  async function processInboundMessage(message, { onlyReplyForRequestId = null, onlyDirectory = false, fromStartupCatchUp = false } = {}) {
     if (closed || !message) return;
     const table = getTable?.() ?? null;
     if (!table?.peerChannelId || !table?.machineLabel) return;
@@ -428,7 +738,7 @@ function createPeerChannel({ context, getTable = null, log }) {
     if (message.webhookId || message.webhook_id) return;
     if (message.author?.bot !== true) return;
 
-    const ownBotId = context.bot?.id ?? context.discord?.client?.user?.id ?? null;
+    const ownBotId = ownBotUserId();
     const senderPeerLabel = peerLabelForBot(table, message.author?.id, ownBotId);
     if (!senderPeerLabel) return;
 
@@ -437,6 +747,14 @@ function createPeerChannel({ context, getTable = null, log }) {
 
     const parsed = parsePeerMessage(message.content);
     if (!parsed) return;
+
+    if (onlyDirectory) {
+      if (!parsed.continuation) {
+        if (parsed.envelope.kind !== "directory") return;
+      } else if (parsed.kind !== "directory") {
+        return;
+      }
+    }
 
     if (onlyReplyForRequestId !== null) {
       if (!parsed.continuation) {
@@ -456,7 +774,7 @@ function createPeerChannel({ context, getTable = null, log }) {
       if (!spec) return;
       if (!spec.isValidEnvelope(envelope)) return;
       if (envelope.from_machine !== senderPeerLabel) return;
-      if (envelope.to_machine !== table.machineLabel) return;
+      if (spec.requiresToMachine !== false && envelope.to_machine !== table.machineLabel) return;
 
       const part1TimestampMs = extractTimestampMs(message);
       if (!Number.isFinite(part1TimestampMs)) return;
@@ -893,16 +1211,47 @@ function createPeerChannel({ context, getTable = null, log }) {
         const tsMs = extractTimestampMs(msg);
         return !Number.isFinite(tsMs) || tsMs >= windowStartMs;
       });
+      const inWindowIds = new Set();
 
       if (inWindow.length > 0) {
         const isStartup = trigger === "startup";
         await enqueueInbound(async () => {
           for (const msg of inWindow) {
             if (closed) return;
+            if (msg?.id) inWindowIds.add(String(msg.id));
             await processInboundMessage(msg, { fromStartupCatchUp: isStartup });
           }
           pruneAssemblies(Date.now(), discordNowMs());
         });
+      }
+      if (closed) return false;
+
+      if (trigger === "startup" && hasMissingPeerDirectory(table)) {
+        try {
+          const recent = await withDeadline(null, () => discordRequest(
+            "GET",
+            `/channels/${peerChannelId}/messages`,
+            { token: context.token, query: { limit: DIRECTORY_FALLBACK_FETCH_LIMIT } },
+          ));
+          if (!closed && Array.isArray(recent) && recent.length > 0) {
+            const ordered = [...recent].reverse().sort((a, b) => {
+              const ta = extractTimestampMs(a);
+              const tb = extractTimestampMs(b);
+              if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return ta - tb;
+              return 0;
+            });
+            await enqueueInbound(async () => {
+              for (const msg of ordered) {
+                if (closed) return;
+                if (msg?.id && inWindowIds.has(String(msg.id))) continue;
+                await processInboundMessage(msg, { onlyDirectory: true });
+              }
+              pruneAssemblies(Date.now(), discordNowMs());
+            });
+          }
+        } catch (error) {
+          log?.(`peer_directory_fallback_fetch_failed channel=${peerChannelId} error=${error.message}`);
+        }
       }
       if (closed) return false;
 
@@ -923,6 +1272,9 @@ function createPeerChannel({ context, getTable = null, log }) {
 
       lastCatchUpAtIso = new Date().toISOString();
       ran = true;
+      if (trigger === "startup") {
+        scheduleDirectoryPublish("startup");
+      }
       log?.(`peer_catch_up_done trigger=${trigger} messages=${inWindow.length} open=${openRequests.length}`);
       return true;
     } finally {
@@ -1125,6 +1477,11 @@ function createPeerChannel({ context, getTable = null, log }) {
     closed = true;
     unsubscribeClock();
     assemblies.clear();
+    if (directoryDebounceTimer !== null) {
+      clearTimeout(directoryDebounceTimer);
+      pendingTimers.delete(directoryDebounceTimer);
+      directoryDebounceTimer = null;
+    }
     for (const timer of pendingTimers) clearTimeout(timer);
     pendingTimers.clear();
   }
@@ -1141,6 +1498,11 @@ function createPeerChannel({ context, getTable = null, log }) {
     catchUp,
     lastCatchUpAt,
     setHandlers,
+    getPeerDirectory,
+    getAllPeerDirectories,
+    lookupPeerChannel,
+    getDirectorySummary,
+    scheduleDirectoryPublish,
     hasClockSample,
     clockUncertaintyMs,
     discordNowMs,
