@@ -397,6 +397,16 @@ test("buildLocalDirectorySnapshot, peer-directory listTargets (mesh + explicit g
   assert.equal(snapshotJson.includes("/secret/local"), false);
   assert.equal(snapshotJson.includes("beta-win"), false);
 
+  // When allow_root is false, buildLocalDirectorySnapshot omits root channel_ids and sets live=false.
+  const prevTable = currentTable;
+  currentTable = {
+    ...prevTable,
+    agentMessagePolicy: { ...prevTable.agentMessagePolicy, allow_root: false },
+  };
+  const noRootSnapshot = await manager.buildLocalDirectorySnapshot();
+  assert.deepEqual(noRootSnapshot.root, { enabled: false, live: false, channel_ids: [] });
+  currentTable = prevTable;
+
   const makeCtx = (session) => ({
     table: currentTable,
     session,

@@ -2488,8 +2488,8 @@ function createAgentMessages({
     return {
       root: {
         enabled: rootEnabled,
-        live: isCapableListener(rootListener),
-        channel_ids: [...(table?.rootChannels ?? [])].map(String).sort(),
+        live: rootEnabled ? isCapableListener(rootListener) : false,
+        channel_ids: rootEnabled ? [...(table?.rootChannels ?? [])].map(String).sort() : [],
       },
       projects,
     };

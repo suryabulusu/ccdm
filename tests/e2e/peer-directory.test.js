@@ -573,7 +573,7 @@ test("scheduleDirectoryPublish debounces, deduplicates unchanged hash, publishes
 
     const expectedHash = sha256Hex(JSON.stringify(currentPayload));
     const parsed1 = parsePeerMessage(posted[0].content);
-    assert.equal(parsed1.envelope.id, `dir-${expectedHash.slice(0, 12)}`);
+    assert.match(parsed1.envelope.id, new RegExp(`^dir-${expectedHash.slice(0, 8)}-[0-9a-f]{8}$`));
     assert.equal(parsed1.envelope.from_machine, "mac");
 
     // Trigger again with unchanged payload -> hash matches, zero extra posts!
@@ -1129,4 +1129,158 @@ test("two-Router E2E grant isolation: restricted mac project sees neither win:ro
   await winRoot.close();
   await restricted.close();
   await alpha.close();
+});
+
+test("directory publish uses distinct per-publish IDs/nonces across restarts, republishes on machine.label change, and re-reads table after buildLocalDirectory", async () => {
+  const posted = [];
+  let postCounter = 0;
+  const restoreFetch = mockFetch(async (req) => {
+    if (req.method === "POST" && req.path.endsWith("/messages")) {
+      postCounter += 1;
+      posted.push({ path: req.path, body: req.body });
+      return { status: 200, body: { id: `pub-${postCounter}`, timestamp: new Date().toISOString() } };
+    }
+    return { status: 200, body: {} };
+  });
+
+  const payloadS1 = {
+    root: { enabled: false, live: false, channel_ids: [] },
+    projects: [{ project: "alpha", channel_id: "alpha-ch", channel_live: true, threads: [] }],
+  };
+  let table = makeTable({ machineLabel: "mac", peerChannelId: PEER_CHANNEL_ID });
+
+  // Instance 1 publishes S1, then hot-reloads machine.label -> republishes with new from_machine & distinct nonce.
+  const pc1 = createPeerChannel({
+    context: { token: MAC_TOKEN, bot: { id: MAC_BOT_ID }, gateway: { state: "ready" } },
+    getTable: () => table,
+    log: () => {},
+    buildLocalDirectory: async () => payloadS1,
+    directoryDebounceMs: 10,
+  });
+
+  // Instance 2 simulates a Router restart back in state S1 -> must emit a distinct directoryId & nonce.
+  const pc2 = createPeerChannel({
+    context: { token: MAC_TOKEN, bot: { id: MAC_BOT_ID }, gateway: { state: "ready" } },
+    getTable: () => makeTable({ machineLabel: "mac", peerChannelId: PEER_CHANNEL_ID }),
+    log: () => {},
+    buildLocalDirectory: async () => payloadS1,
+    directoryDebounceMs: 10,
+  });
+
+  // Instance 3 simulates peerChannelId cleared while buildLocalDirectory() is in flight -> must abort posting.
+  let table3 = makeTable({ machineLabel: "mac", peerChannelId: PEER_CHANNEL_ID });
+  const pc3 = createPeerChannel({
+    context: { token: MAC_TOKEN, bot: { id: MAC_BOT_ID }, gateway: { state: "ready" } },
+    getTable: () => table3,
+    log: () => {},
+    buildLocalDirectory: async () => {
+      table3 = makeTable({ machineLabel: "mac", peerChannelId: null });
+      return payloadS1;
+    },
+    directoryDebounceMs: 10,
+  });
+
+  try {
+    pc1.scheduleDirectoryPublish("s1");
+    await waitFor(() => (posted.length >= 1 ? posted : null), () => "pc1 S1 published");
+    const first = posted[0];
+    const firstParsed = parsePeerMessage(first.body.content);
+    assert.equal(firstParsed.envelope.from_machine, "mac");
+
+    // Hot-reload machineLabel with identical payload -> must republish under new label.
+    table = makeTable({ machineLabel: "mac-studio", peerChannelId: PEER_CHANNEL_ID });
+    pc1.scheduleDirectoryPublish("label-changed");
+    await waitFor(() => (posted.length >= 2 ? posted : null), () => "pc1 republished after machine.label change");
+    const renamedParsed = parsePeerMessage(posted[1].body.content);
+    assert.equal(renamedParsed.envelope.from_machine, "mac-studio");
+    assert.notEqual(posted[1].body.nonce, first.body.nonce);
+
+    // Simulated restart publishing identical S1 -> distinct directoryId and distinct nonce!
+    pc2.scheduleDirectoryPublish("restart-s1");
+    await waitFor(() => (posted.length >= 3 ? posted : null), () => "pc2 S1 published after restart");
+    const restartParsed = parsePeerMessage(posted[2].body.content);
+    assert.notEqual(restartParsed.envelope.id, firstParsed.envelope.id);
+    assert.notEqual(posted[2].body.nonce, first.body.nonce);
+
+    // Table cleared mid-build -> zero posts from pc3.
+    const beforePc3 = posted.length;
+    pc3.scheduleDirectoryPublish("cleared-mid-build");
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(posted.length, beforePc3, "must not post when peerChannelId disappeared during buildLocalDirectory");
+  } finally {
+    pc1.close();
+    pc2.close();
+    pc3.close();
+    restoreFetch();
+  }
+});
+
+test("partial-publish multi-part directory recovery: stale incomplete assembly never poisons a later A -> B -> A publish", async () => {
+  const table = makeTable();
+  const peerChannel = createPeerChannel({
+    context: { token: MAC_TOKEN, bot: { id: MAC_BOT_ID }, gateway: { state: "ready" } },
+    getTable: () => table,
+    log: () => {},
+  });
+
+  try {
+    const payloadS1 = makeLargeDirectoryPayload(55);
+    const payloadS2 = {
+      root: { enabled: false, live: false, channel_ids: [] },
+      projects: [{ project: "only-s2", channel_id: "s2-ch", channel_live: true, threads: [] }],
+    };
+
+    // 1. Partial multi-part publish of S1 at t1 (part 1 arrives, remaining parts lost).
+    const s1Partial = formatPeerDirectoryParts({
+      directoryId: "dir-reused-id",
+      fromMachine: "win",
+      generatedAt: "2026-12-07T03:00:00.000Z",
+      payload: payloadS1,
+    });
+    assert.ok(s1Partial.messages.length >= 3);
+    await peerChannel.handleMessage(makeDiscordMsg({
+      id: "m-s1-partial-p1",
+      content: s1Partial.messages[0],
+      createdTimestamp: Date.parse("2026-12-07T03:00:01.000Z"),
+    }));
+    assert.equal(peerChannel.getPeerDirectory("win"), null);
+
+    // 2. Complete single-part S2 at t2 > t1 lands cleanly.
+    const s2Complete = formatPeerDirectoryParts({
+      directoryId: "dir-s2-clean",
+      fromMachine: "win",
+      generatedAt: "2026-12-07T03:01:00.000Z",
+      payload: payloadS2,
+    });
+    await peerChannel.handleMessage(makeDiscordMsg({
+      id: "m-s2-complete",
+      content: s2Complete.messages[0],
+      createdTimestamp: Date.parse("2026-12-07T03:01:01.000Z"),
+    }));
+    assert.equal(peerChannel.getPeerDirectory("win")?.projects.length, 1);
+    assert.equal(peerChannel.getPeerDirectory("win")?.projects[0].project, "only-s2");
+
+    // 3. Complete multi-part S1 at t3 > t2 (even if sharing the same directoryId) replaces stale assembly and lands!
+    const s1Retry = formatPeerDirectoryParts({
+      directoryId: "dir-reused-id",
+      fromMachine: "win",
+      generatedAt: "2026-12-07T03:02:00.000Z",
+      payload: payloadS1,
+    });
+    const t3Base = Date.parse("2026-12-07T03:02:01.000Z");
+    for (let i = 0; i < s1Retry.messages.length; i += 1) {
+      await peerChannel.handleMessage(makeDiscordMsg({
+        id: `m-s1-retry-p${i + 1}`,
+        content: s1Retry.messages[i],
+        createdTimestamp: t3Base + i,
+      }));
+    }
+
+    const finalDir = peerChannel.getPeerDirectory("win");
+    assert.ok(finalDir);
+    assert.equal(finalDir.generated_at, "2026-12-07T03:02:00.000Z");
+    assert.equal(finalDir.projects.length, 55);
+  } finally {
+    peerChannel.close();
+  }
 });

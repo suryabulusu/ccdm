@@ -140,7 +140,7 @@ function createPeerChannel({
   let directoryPublishQueue = Promise.resolve();
   let lastPublishedHash = null;
   let lastPublishedChannelId = null;
-  let directoryPublishSeq = 0;
+  let lastPublishedMachineLabel = null;
   // Estimated offset `T_discord - T_local` in ms, learned from Discord's own responses.
   let clockOffsetMs = null;
   let clockOffsetHighMs = null;
@@ -438,7 +438,7 @@ function createPeerChannel({
   async function publishLocalDirectory(reason) {
     if (closed || typeof buildLocalDirectory !== "function") return false;
     if (!isGatewayReady()) return false;
-    const table = getTable?.() ?? null;
+    let table = getTable?.() ?? null;
     if (!table?.machineLabel || !table?.peerChannelId) return false;
     if (!hasConfiguredNonOwnPeer(table)) return false;
 
@@ -449,7 +449,11 @@ function createPeerChannel({
       log?.(`peer_directory_build_failed reason=${reason} error=${error.message}`);
       return false;
     }
-    if (closed) return false;
+    if (closed || !isGatewayReady()) return false;
+
+    table = getTable?.() ?? null;
+    if (!table?.machineLabel || !table?.peerChannelId) return false;
+    if (!hasConfiguredNonOwnPeer(table)) return false;
 
     const payload = validateDirectoryPayload(rawPayload);
     if (!payload) {
@@ -459,11 +463,15 @@ function createPeerChannel({
 
     const serialized = JSON.stringify(payload);
     const hash = sha256Hex(serialized);
-    if (hash === lastPublishedHash && table.peerChannelId === lastPublishedChannelId) {
+    if (
+      hash === lastPublishedHash
+      && table.peerChannelId === lastPublishedChannelId
+      && table.machineLabel === lastPublishedMachineLabel
+    ) {
       return false;
     }
 
-    const directoryId = `dir-${hash.slice(0, 12)}`;
+    const directoryId = `dir-${hash.slice(0, 8)}-${crypto.randomBytes(4).toString("hex")}`;
     const generatedAt = new Date().toISOString();
     const formatted = formatPeerDirectoryParts({
       directoryId,
@@ -476,12 +484,10 @@ function createPeerChannel({
       return false;
     }
 
-    directoryPublishSeq += 1;
-    const publishNonceKey = `${directoryId}:${directoryPublishSeq}`;
     try {
       for (let index = 0; index < formatted.messages.length; index += 1) {
         if (closed) return false;
-        const nonce = peerPostNonce(publishNonceKey, "directory", index + 1);
+        const nonce = peerPostNonce(directoryId, "directory", index + 1);
         await withDeadline(null, () => discordRequest("POST", `/channels/${table.peerChannelId}/messages`, {
           token: context.token,
           body: {
@@ -495,6 +501,7 @@ function createPeerChannel({
       if (closed) return false;
       lastPublishedHash = hash;
       lastPublishedChannelId = table.peerChannelId;
+      lastPublishedMachineLabel = table.machineLabel;
       log?.(`peer_directory_published reason=${reason} id=${directoryId} parts=${formatted.messages.length} projects=${payload.projects.length}`);
       return true;
     } catch (error) {
@@ -861,6 +868,22 @@ function createPeerChannel({
         // Drop any waiting continuation parts whose total disagrees with part 1.
         for (const [partNum, piece] of [...entry.parts.entries()]) {
           if (partNum !== 1 && piece.total !== envelope.parts) entry.parts.delete(partNum);
+        }
+      } else if (kind === "directory") {
+        const incomingGenMs = Date.parse(envelope.generated_at);
+        const existingGenMs = Date.parse(entry.envelope.generated_at);
+        const isNewer = Number.isFinite(incomingGenMs) && (
+          !Number.isFinite(existingGenMs)
+          || incomingGenMs > existingGenMs
+          || (incomingGenMs === existingGenMs && part1TimestampMs >= entry.part1TimestampMs)
+        );
+        if (isNewer) {
+          entry.createdAtMs = now;
+          entry.envelope = envelope;
+          entry.part1MessageId = messageId;
+          entry.part1TimestampMs = part1TimestampMs;
+          entry.parts.clear();
+          entry.parts.set(1, { messageId, body, timestampMs: part1TimestampMs });
         }
       } else if (
         kind === "request"
