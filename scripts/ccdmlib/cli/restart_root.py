@@ -48,6 +48,7 @@ _BRIDGE_SCRIPT = "scripts/codex-bridge.js"
 _GEMINI_BRIDGE_SCRIPT = "scripts/gemini-bridge.js"
 _GEMINI_MODEL_RE = re.compile(r"[A-Za-z0-9._:-]+")
 _GEMINI_EFFORTS = ("low", "medium", "high", "xhigh")
+_ROOT_PROVIDERS = ("claude", "codex", "gemini")
 
 # tmux: today's waits of 1 s, 2 s and 1 s. ccdm-host: as a project stop.
 _TMUX_GRACE_MS = 1000
@@ -954,15 +955,39 @@ def _pid(value: str) -> int:
     return pid
 
 
+def _resolve_root_provider(registry_path: str, explicit: Optional[str]) -> str:
+    """Provider to start: CLI ``--provider`` -> registry ``root_provider`` -> ``claude``."""
+    if explicit is not None:
+        return explicit
+    if not os.path.exists(registry_path):
+        return "claude"
+    try:
+        with open(registry_path, encoding="utf-8") as stream:
+            loaded = json.load(stream)
+    except (OSError, json.JSONDecodeError) as error:
+        raise _Refused(f"Could not read {registry_path}: {error}") from None
+    if not isinstance(loaded, dict):
+        raise _Refused(f"Invalid registry in {registry_path}: expected a JSON object")
+    raw = loaded.get("root_provider")
+    if raw is None:
+        return "claude"
+    if not isinstance(raw, str) or raw not in _ROOT_PROVIDERS:
+        raise _Refused(
+            f"Invalid root_provider {raw!r} in {registry_path} (expected claude, codex, or gemini)"
+        )
+    return raw
+
+
 def _handler(args: argparse.Namespace) -> int:
-    if args.channel is not None and args.provider == "claude":
-        args.parser.error("a channel is only for root Codex or Gemini: add --provider codex or --provider gemini")
     if args.after_started_at is not None and args.after_pid is None:
         args.parser.error("--after-started-at needs --after-pid")
     try:
-        if args.provider == "codex":
+        provider = _resolve_root_provider(str(_launch.repo_root() / "registry.json"), args.provider)
+        if args.channel is not None and provider == "claude":
+            args.parser.error("a channel is only for root Codex or Gemini: add --provider codex or --provider gemini")
+        if provider == "codex":
             return _restart_codex(args)
-        if args.provider == "gemini":
+        if provider == "gemini":
             return _restart_gemini(args)
         return _restart_claude(args)
     except _Refused as refusal:
@@ -981,7 +1006,12 @@ def register(subparsers: Any) -> None:
         description="Restart the root agent: a fresh root key, the running root stopped, and a new root "
         "started in session 'root_agent'. Run from inside root's own session, the work moves to a detached copy.",
     )
-    parser.add_argument("--provider", choices=("claude", "codex", "gemini"), default="claude", help="which root to start (default: claude)")
+    parser.add_argument(
+        "--provider",
+        choices=_ROOT_PROVIDERS,
+        default=None,
+        help="which root to start (default: registry root_provider, or claude)",
+    )
     parser.add_argument("--account", metavar="ALIAS", help="account alias in the provider's *_accounts map (overrides root_<provider>_account)")
     parser.add_argument("channel", nargs="?", help="root Codex/Gemini channel; needed when the registry lists several root channels")
     parser.add_argument("--after-pid", type=_pid, metavar="PID", help="first wait up to 30 s for this process to exit")
