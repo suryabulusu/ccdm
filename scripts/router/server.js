@@ -131,8 +131,15 @@ function createRouterServer({ stateDir, socketPath, getTable, gateway, registry,
   // This start's secret on Windows; POSIX has no server proof.
   let proofSecret = null;
 
-  const peerChannel = createPeerChannel({ context, getTable, log });
-  const agentMessages = createAgentMessages({
+  let agentMessages = null;
+  const peerChannel = createPeerChannel({
+    context,
+    gateway,
+    getTable,
+    log,
+    buildLocalDirectory: () => agentMessages?.buildLocalDirectorySnapshot?.(),
+  });
+  agentMessages = createAgentMessages({
     stateDir,
     context,
     getTable,
@@ -182,17 +189,22 @@ function createRouterServer({ stateDir, socketPath, getTable, gateway, registry,
 
   // A thread listener that goes, revoked or disconnected, is reported to the supervisor.
   function forget(connection, reason = "disconnected") {
+    let directoryChanged = false;
     if (connection.role === "thread") {
       threadOps.delete(connection);
       const { project, thread_id: threadId } = connection.route;
       if (threadSessions.get(threadId) === connection) {
         threadSessions.delete(threadId);
         deliverSupervisor({ event: "thread_session_revoked", project, thread_id: threadId, reason });
+        directoryChanged = true;
       }
     } else if (connection.listener === false) {
       opConnections.delete(connection);
     } else if (connection.role === "root") {
-      if (rootSession === connection) rootSession = null;
+      if (rootSession === connection) {
+        rootSession = null;
+        directoryChanged = true;
+      }
     } else if (connection.role === "observer") {
       if (observerSession === connection) observerSession = null;
     } else if (connection.role === "supervisor") {
@@ -205,6 +217,10 @@ function createRouterServer({ stateDir, socketPath, getTable, gateway, registry,
       }
     } else if (connection.route && sessions.get(connection.route.project) === connection) {
       sessions.delete(connection.route.project);
+      directoryChanged = true;
+    }
+    if (directoryChanged && connection.capabilities?.has("agent_messages")) {
+      peerChannel.scheduleDirectoryPublish(`${connection.role}_disconnected`);
     }
   }
 
@@ -300,6 +316,9 @@ function createRouterServer({ stateDir, socketPath, getTable, gateway, registry,
         type: "hello_ok", v: PROTOCOL_VERSION, scope: { project: "root", root_channels: [...getTable().rootChannels] },
       });
       agentMessages.onListenerHello(connection);
+      if (connection.capabilities?.has("agent_messages")) {
+        peerChannel.scheduleDirectoryPublish("root_hello");
+      }
       return;
     }
     if (frame.role === "observer") {
@@ -351,6 +370,9 @@ function createRouterServer({ stateDir, socketPath, getTable, gateway, registry,
     sessions.set(route.project, connection);
     send(connection.socket, { type: "hello_ok", v: PROTOCOL_VERSION, scope: projectScope(route) });
     agentMessages.onListenerHello(connection);
+    if (connection.capabilities?.has("agent_messages")) {
+      peerChannel.scheduleDirectoryPublish("project_hello");
+    }
   }
 
   // Whether the gateway is ready, waiting up to `helloReadyWaitMs()` for it.
@@ -420,7 +442,12 @@ function createRouterServer({ stateDir, socketPath, getTable, gateway, registry,
     }
     const { webhook_id: _webhook, ...scope } = threadRoute;
     send(connection.socket, { type: "hello_ok", v: PROTOCOL_VERSION, scope });
-    if (frame.listener !== false) agentMessages.onListenerHello(connection);
+    if (frame.listener !== false) {
+      agentMessages.onListenerHello(connection);
+      if (connection.capabilities?.has("agent_messages")) {
+        peerChannel.scheduleDirectoryPublish("thread_hello");
+      }
+    }
   }
 
   async function request(connection, frame) {
@@ -613,6 +640,7 @@ function createRouterServer({ stateDir, socketPath, getTable, gateway, registry,
       if (getTable().peerChannelId && !peerChannel.hasClockSample()) {
         peerChannel.syncClock();
       }
+      peerChannel.scheduleDirectoryPublish("routes_refreshed");
     },
     close() {
       keysWatcher?.close();

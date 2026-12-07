@@ -428,7 +428,6 @@ test("unknown_target, ambiguous_target, and not_granted follow grant-first rules
     ["ungranted-project-thread-id-under-beta", "beta/gamma-thread", "unknown_target"],
     ["private-thread-id", "beta/beta-private", "unknown_target"],
     ["private-thread-link", "https://discord.com/channels/guild-id/beta-private", "unknown_target"],
-    ["granted-channel-link-not-thread", "https://discord.com/channels/guild-id/beta-channel", "unknown_target"],
     ["offline-thread-by-name", "beta/Offline Name", "unknown_target"],
     ["missing-thread-by-name", "beta/No Such Thread", "unknown_target"],
     // ambiguous_target for two live threads sharing a name

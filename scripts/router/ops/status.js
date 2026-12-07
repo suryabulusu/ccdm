@@ -127,6 +127,13 @@ async function peerStatus(ctx) {
       }
     }
   }
+  const rawDirectories = ctx.peerDirectories !== undefined
+    ? ctx.peerDirectories
+    : (ctx.peerChannel?.getDirectorySummary?.() ?? null);
+  const directories = rawDirectories && typeof rawDirectories === "object" && !Array.isArray(rawDirectories)
+    && Object.keys(rawDirectories).length > 0
+    ? rawDirectories
+    : null;
   return {
     label: ctx.table.machineLabel ?? null,
     ...(ctx.table.legacyMachineLabel ? { legacy_label: ctx.table.legacyMachineLabel } : {}),
@@ -136,7 +143,24 @@ async function peerStatus(ctx) {
     everyone_can_view: everyoneCanView,
     peers,
     last_catch_up_at: ctx.peerChannel?.lastCatchUpAt?.() ?? null,
+    ...(directories ? { directories } : {}),
   };
+}
+
+function formatPeerDirectoriesText(directories) {
+  if (!directories || typeof directories !== "object" || Array.isArray(directories)) return [];
+  const entries = Object.entries(directories);
+  if (entries.length === 0) return [];
+  const lines = [];
+  for (const [peerLabel, summary] of entries) {
+    if (!summary || typeof summary !== "object") continue;
+    const rootState = summary.root_enabled ? (summary.root_live ? "live" : "offline") : "off";
+    const liveProjects = Number.isInteger(summary.live_project_count) ? summary.live_project_count : 0;
+    const totalProjects = Number.isInteger(summary.project_count) ? summary.project_count : 0;
+    const updated = summary.updated_at ? ` updated=${summary.updated_at}` : "";
+    lines.push(`  directory ${peerLabel}: projects=${liveProjects}/${totalProjects} live root=${rootState}${updated}`);
+  }
+  return lines;
 }
 
 async function status(ctx, args = {}) {
@@ -166,6 +190,7 @@ async function status(ctx, args = {}) {
 }
 
 module.exports = {
+  formatPeerDirectoriesText,
   ops: {
     status: { roles: ["status"], scoped: false, run: status },
   },

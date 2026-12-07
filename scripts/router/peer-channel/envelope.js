@@ -18,7 +18,11 @@ const ENVELOPE_VERSION = 1;
 // a long whitespace run cannot be split on a non-whitespace boundary without
 // Discord's content trimming removing part of the body.
 const PART_END_SENTINEL = "|";
-const CONTINUATION_HEADER_RE = /^-# ⇄ Agent (Request|Reply) · ([^\s·]+) · part (\d+)\/(\d+)$/;
+const CONTINUATION_HEADER_RE = /^-# ⇄ Agent (Request|Reply|Directory) · ([^\s·]+) · part (\d+)\/(\d+)$/;
+const MAX_DIRECTORY_ROOT_CHANNELS = 50;
+const MAX_DIRECTORY_PROJECTS = 500;
+const MAX_DIRECTORY_THREADS_PER_PROJECT = 200;
+const MAX_DIRECTORY_STRING_LENGTH = 256;
 
 const isNonEmptyString = value => typeof value === "string" && value.trim().length > 0;
 const isPlainObject = value => Boolean(value && typeof value === "object" && !Array.isArray(value));
@@ -76,6 +80,10 @@ function buildReplyHeader({ fromMachine, toMachine, from, to, requestId }) {
   const fromLabel = formatConversationLabel({ ...from, machine: fromMachine });
   const toLabel = formatConversationLabel({ ...to, machine: toMachine });
   return `${RECORD_PREFIX}Reply from **${fromLabel}** to **${toLabel}** · ${requestId}`;
+}
+
+function buildDirectoryHeader({ fromMachine, directoryId }) {
+  return `${RECORD_PREFIX}Directory from **${fromMachine}** · ${directoryId}`;
 }
 
 function buildPeerParts({ kindWord, requestId, header, baseEnvelope, trimmedText, partEnd = null }) {
@@ -216,6 +224,94 @@ function formatPeerReplyParts({
   return formatPeerParts({ kindWord: "Reply", requestId, header, baseEnvelope, trimmedText });
 }
 
+function formatPeerDirectoryParts({
+  directoryId,
+  fromMachine,
+  generatedAt,
+  payload,
+}) {
+  const trimmedText = JSON.stringify(payload);
+  const chars = trimmedText.length;
+  const sha256 = sha256Hex(trimmedText);
+  const header = buildDirectoryHeader({ fromMachine, directoryId });
+
+  const baseEnvelope = {
+    v: ENVELOPE_VERSION,
+    kind: "directory",
+    id: directoryId,
+    from_machine: fromMachine,
+    generated_at: generatedAt,
+    parts: 1,
+    chars,
+    sha256,
+  };
+
+  return formatPeerParts({ kindWord: "Directory", requestId: directoryId, header, baseEnvelope, trimmedText });
+}
+
+function validateDirectoryPayload(raw) {
+  let parsed = raw;
+  if (typeof raw === "string") {
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+  if (!isPlainObject(parsed)) return null;
+
+  if (!isPlainObject(parsed.root)) return null;
+  if (typeof parsed.root.enabled !== "boolean") return null;
+  if (typeof parsed.root.live !== "boolean") return null;
+  if (!Array.isArray(parsed.root.channel_ids) || parsed.root.channel_ids.length > MAX_DIRECTORY_ROOT_CHANNELS) {
+    return null;
+  }
+  const channelIds = [];
+  for (const id of parsed.root.channel_ids) {
+    if (!isNonEmptyString(id) || id.length > MAX_DIRECTORY_STRING_LENGTH) return null;
+    channelIds.push(id.trim());
+  }
+
+  if (!Array.isArray(parsed.projects) || parsed.projects.length > MAX_DIRECTORY_PROJECTS) {
+    return null;
+  }
+  const projects = [];
+  for (const proj of parsed.projects) {
+    if (!isPlainObject(proj)) return null;
+    if (!isNonEmptyString(proj.project) || proj.project.length > MAX_DIRECTORY_STRING_LENGTH) return null;
+    if (!isNonEmptyString(proj.channel_id) || proj.channel_id.length > MAX_DIRECTORY_STRING_LENGTH) return null;
+    if (typeof proj.channel_live !== "boolean") return null;
+    if (!Array.isArray(proj.threads) || proj.threads.length > MAX_DIRECTORY_THREADS_PER_PROJECT) return null;
+    const threads = [];
+    for (const thread of proj.threads) {
+      if (!isPlainObject(thread)) return null;
+      if (!isNonEmptyString(thread.id) || thread.id.length > MAX_DIRECTORY_STRING_LENGTH) return null;
+      if (thread.name !== null && (typeof thread.name !== "string" || thread.name.length > MAX_DIRECTORY_STRING_LENGTH)) {
+        return null;
+      }
+      threads.push({
+        id: thread.id.trim(),
+        name: thread.name === null ? null : thread.name,
+      });
+    }
+    projects.push({
+      project: proj.project.trim(),
+      channel_id: proj.channel_id.trim(),
+      channel_live: proj.channel_live,
+      threads,
+    });
+  }
+
+  return {
+    root: {
+      enabled: parsed.root.enabled,
+      live: parsed.root.live,
+      channel_ids: channelIds,
+    },
+    projects,
+  };
+}
+
 // Reads strictly by line position and never scans body text.
 function parsePeerMessage(content) {
   if (typeof content !== "string") return null;
@@ -314,14 +410,32 @@ function isValidReplyEnvelope(envelope) {
   return true;
 }
 
+function isValidDirectoryEnvelope(envelope) {
+  if (!isPlainObject(envelope)) return false;
+  if (envelope.v !== ENVELOPE_VERSION || envelope.kind !== "directory") return false;
+  if (!isNonEmptyString(envelope.id)) return false;
+  if (!isNonEmptyString(envelope.from_machine)) return false;
+  if (!isNonEmptyString(envelope.generated_at) || !Number.isFinite(Date.parse(envelope.generated_at))) {
+    return false;
+  }
+  if (!Number.isInteger(envelope.parts) || envelope.parts < 1) return false;
+  if (!Number.isInteger(envelope.chars) || envelope.chars < 2) return false;
+  if (typeof envelope.sha256 !== "string" || !/^[0-9a-f]{64}$/i.test(envelope.sha256)) return false;
+  if (envelope.part_end !== undefined && envelope.part_end !== PART_END_SENTINEL) return false;
+  return true;
+}
+
 module.exports = {
   ENVELOPE_VERSION,
   PART_END_SENTINEL,
+  formatPeerDirectoryParts,
   formatPeerReplyParts,
   formatPeerRequestParts,
+  isValidDirectoryEnvelope,
   isValidReplyEnvelope,
   isValidRequestEnvelope,
   parsePeerMessage,
   sha256Hex,
   stripPartEnd,
+  validateDirectoryPayload,
 };

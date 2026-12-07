@@ -21,7 +21,8 @@ const { createAttachmentCache } = require("./router/attachments.js");
 const { RouterClient } = require("./router/client.js");
 const { discordRequest } = require("./router/discord-rest.js");
 const { acquireRouterLock } = require("./router/lock.js");
-const { classifyMessage, classifyReaction, observedMessage, supervisedMessage, threadRoute } = require("./router/inbound.js");
+const { annotateChannelMentions, classifyMessage, classifyReaction, observedMessage, supervisedMessage, threadRoute } = require("./router/inbound.js");
+const { formatPeerDirectoriesText } = require("./router/ops/status.js");
 const { preflight } = require("./router/preflight.js");
 const { probe } = require("./router/probe.js");
 const { registryPath, rootStateDir, rootToken, socketPath, stateDir } = require("./router/paths.js");
@@ -102,17 +103,22 @@ async function serve() {
   async function routeThreadMessage(message, thread) {
     const routed = classifyMessage(table, message, thread);
     if (routed) attachments.remember(routed.event);
-    const delivered = Boolean(routed?.thread) && server.deliverThread(thread.thread_id, routed.event);
-    if (routed?.thread && routed.event?.event === "message") {
+    let event = routed?.event;
+    if (routed && (routed.thread || routed.root) && event?.event === "message"
+      && event.author?.is_owner === true && typeof event.content === "string" && event.content.includes("<#")) {
+      event = await annotateChannelMentions(event, client);
+    }
+    const delivered = Boolean(routed?.thread) && server.deliverThread(thread.thread_id, event);
+    if (routed?.thread && event?.event === "message") {
       // Guest input always taints; owner input only clears taint when actually delivered to a live session.
-      if (!routed.event.author?.is_owner || delivered) {
-        server.noteConversationHumanInput(thread.thread_id, routed.event.author, { isMessage: true });
+      if (!event.author?.is_owner || delivered) {
+        server.noteConversationHumanInput(thread.thread_id, event.author, { isMessage: true });
       }
     }
     const supervised = server.deliverSupervisor(supervisedMessage(table, message, thread, delivered));
     if (!routed || delivered) return;
     if (routed.root) {
-      if (!server.deliverRoot(routed.event)) await markOffline(thread.thread_id, message.id);
+      if (!server.deliverRoot(event)) await markOffline(thread.thread_id, message.id);
       return;
     }
     const command = routed.supervisor ? routed.event : routed.fallback;
@@ -140,13 +146,18 @@ async function serve() {
         if (!server.deliverSupervisor(routed.event)) await markOffline(routed.route.channel_id, message.id);
         return;
       }
+      let event = routed.event;
+      if (event?.event === "message" && event.author?.is_owner === true
+        && typeof event.content === "string" && event.content.includes("<#")) {
+        event = await annotateChannelMentions(event, client);
+      }
       const delivered = routed.root
-        ? server.deliverRoot(routed.event)
-        : server.deliver(routed.route.project, routed.event);
-      if (!routed.root && routed.event?.event === "message") {
+        ? server.deliverRoot(event)
+        : server.deliver(routed.route.project, event);
+      if (!routed.root && event?.event === "message") {
         // Guest input always taints; owner input only clears taint when actually delivered to a live session.
-        if (!routed.event.author?.is_owner || delivered) {
-          server.noteConversationHumanInput(routed.route.channel_id, routed.event.author, { isMessage: true });
+        if (!event.author?.is_owner || delivered) {
+          server.noteConversationHumanInput(routed.route.channel_id, event.author, { isMessage: true });
         }
       }
       if (delivered) return;
@@ -372,6 +383,9 @@ async function status(json = false) {
       for (const peer of peers) {
         const ignored = peer.ignored ? " ignored (own bot)" : "";
         console.log(`  ${peer.label} bot_user_id=${peer.bot_user_id}${ignored}`);
+      }
+      for (const line of formatPeerDirectoriesText(result.peer.directories)) {
+        console.log(line);
       }
       if (result.peer.channel_id && result.peer.channel_exists === false) {
         console.log(`warning: peer channel ${result.peer.channel_id} does not exist in Discord`);
