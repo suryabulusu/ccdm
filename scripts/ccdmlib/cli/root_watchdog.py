@@ -460,11 +460,9 @@ class _WatchdogInterrupted(BaseException):
 
 
 def _run_restart_root(root: Path, provider: str, channel: Optional[str]) -> Tuple[int, str, str]:
-    cmd = [sys.executable, str(root / "scripts" / "ccdm.py"), "restart-root"]
-    if provider == "codex":
-        cmd.extend(["--provider", "codex"])
-        if channel:
-            cmd.append(channel)
+    cmd = [sys.executable, str(root / "scripts" / "ccdm.py"), "restart-root", "--provider", provider]
+    if provider == "codex" and channel:
+        cmd.append(channel)
 
     env = dict(os.environ)
     for key in _STRIPPED_CHILD_ENV:

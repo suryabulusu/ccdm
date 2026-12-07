@@ -990,6 +990,57 @@ test("restart-root-agent refuses unknown root_claude_account before tearing down
   assert.equal(isAlive(rootPid), true);
 });
 
+test("restart-root uses registry root_provider by default, honors --provider override, and refuses invalid root_provider before teardown", async () => {
+  const workspace = createRouterWorkspace();
+  const rootAccountHome = path.join(workspace.homeDir, ".codex-root-default");
+  fs.mkdirSync(rootAccountHome, { recursive: true });
+  const registry = buildRegistry(workspace);
+  registry.root_channels = ["root-channel-id"];
+  registry.codex_accounts = { "codex-root": rootAccountHome };
+  registry.root_codex_account = "codex-root";
+  registry.root_provider = "bogus";
+  seedRegistry(workspace, registry);
+  seedRootCodexFiles(workspace);
+  const rootPid = spawnBystander();
+  seedTmuxSession("root_agent", { pid: rootPid, job: [rootPid], panePid: rootPid, paneOutput: "old root\n" }, { stateDir: workspace.stateDir });
+
+  // Invalid root_provider is refused before touching the running root session.
+  const badProvider = await restartRoot(workspace);
+  assert.notEqual(badProvider.exitCode, 0);
+  assert.match(`${badProvider.stdout}\n${badProvider.stderr}`, /Invalid root_provider 'bogus'.*expected claude, codex, or gemini/);
+  assert.deepEqual(changes(workspace), []);
+  assert.equal(rootSession(workspace).pid, rootPid);
+  assert.equal(isAlive(rootPid), true);
+
+  // Set root_provider to "codex": bare restart-root routes to Codex (launches on POSIX, refuses per D2 on Windows).
+  registry.root_provider = "codex";
+  seedRegistry(workspace, registry);
+  const env = WIN ? undefined : await rootCodexRouterEnv(workspace);
+  const defaultCodex = await restartRoot(workspace, {
+    script: "scripts/ccdm",
+    args: ["restart-root", "root-channel-id"],
+    env,
+  });
+  if (WIN) {
+    assert.notEqual(defaultCodex.exitCode, 0);
+    assert.match(`${defaultCodex.stdout}\n${defaultCodex.stderr}`, /Root Codex is not available on Windows yet/);
+    assert.equal(rootSession(workspace).pid, rootPid);
+  } else {
+    assert.equal(defaultCodex.exitCode, 0, defaultCodex.stderr || defaultCodex.stdout);
+    assert.match(defaultCodex.stdout, /Restarted root Codex agent/);
+    assert.equal(readState(workspace.stateDir).fixtures.tmux.sessions.root_agent.env.CODEX_HOME, rootAccountHome);
+  }
+
+  // Explicit --provider claude overrides registry root_provider.
+  if (WIN) await startRouter(workspace);
+  const overrideClaude = await restartRoot(workspace, {
+    script: "scripts/ccdm",
+    args: ["restart-root", "--provider", "claude"],
+  });
+  assert.equal(overrideClaude.exitCode, 0, overrideClaude.stderr || overrideClaude.stdout);
+  assert.match(overrideClaude.stdout, /Restarted root agent/);
+});
+
 test("restart-root-codex-agent validates the selected home before tearing down root_agent", platformGate("posix", CODEX_ROOT), async () => {
   const workspace = createWorkspace();
   const missingHome = path.join(workspace.homeDir, ".missing-root-codex");
